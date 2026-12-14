@@ -347,9 +347,11 @@ D1 必须对 `(user_id, canonical_url)` 建立唯一约束。
 
 - 范围：精简 Web UI 导入浏览器导出的书签文件（Netscape 书签格式，Chrome、Edge、Firefox、Safari 通用）。KaraClone 专有 procedure：`imports.createBrowserImport`、`addBrowserImportItems`、`startBrowserImport`、`deleteImportJob`，不属于 Karakeep 协议。
 - 解析在浏览器内完成：大文件在 Worker 内解析可能超过免费层每次 10 ms CPU。面板按每块 200 条上传到 D1 暂存表 `import_items`，单次导入最多 5,000 条（Vectorize 免费层约 4,800 条向量）。
-- 映射：只接受 http(s) 链接；标题取自文件；`ADD_DATE` 作为 `created_at`；文件夹名作为 `human` 标签（浏览器根文件夹不生成标签，嵌套文件夹每层一个标签）。URL 规范化与去重同 §9.4；已存在的书签计为“跳过”，但会附加文件夹标签。
-- 处理：队列任务（`import_jobs.kind = 'browser'`）每次处理 5 条：写入书签 → 抓取元数据 → 用户所选对话模型打标签（未选择模型则不打标签）→ 语义索引；每批之后延迟 15 秒重新入队（约每分钟 20 次 LLM 调用，每 5 条书签 1 条队列消息，控制在 Queues 免费层每日 10,000 次操作内）。模型限流（429、Workers AI 容量或每日额度）时暂停并按 60 秒起倍增、最长 1 小时的延迟重试，不丢失进度。`import_items.status` 是逐条断点；完成后删除暂存行。
+- Safari 导出 zip：面板也接受 Safari“导出浏览数据”生成的 zip，在浏览器内解压（`DecompressionStream`），只解压其中的书签 HTML（优先 `Bookmarks.html`，忽略 `__MACOSX/` 和 `._*`）；`Passwords.csv`、`History.json` 等其他文件既不解压也不上传。书签文件解压后上限 20 MB；不支持加密、ZIP64 和 store/deflate 以外的压缩方式。
+- 映射：只接受 http(s) 链接（`feed:`、`javascript:`、`file:` 等计为跳过）；标题取自文件；`ADD_DATE` 作为 `created_at`，无日期（Safari）时取任务开始时间减去序号毫秒，以保持文件顺序；文件夹名作为 `human` 标签（浏览器根文件夹不生成标签，包括 Safari 位于任何 `<DL>` 之外的“Favorites”；嵌套文件夹每层一个标签）。URL 规范化与去重同 §9.4；已存在的书签计为“跳过”，但会附加文件夹标签。
+- 处理：队列任务（`import_jobs.kind = 'browser'`）每次处理 3 条：写入书签 → 抓取元数据 → 用户所选对话模型打标签（未选择模型则不打标签）→ 语义索引；每批之后延迟 9 秒重新入队（约每分钟 20 次 LLM 调用，每 3 条书签 1 条队列消息，5,000 条约 5,000 次操作，控制在 Queues 免费层每日 10,000 次操作内；每批 5 条实测约 50 ms CPU，超出免费层每次 10 ms，故减小批量）。模型限流（429、Workers AI 容量或每日额度）时暂停并按 60 秒起倍增、最长 1 小时的延迟重试，不丢失进度。`import_items.status` 是逐条断点；完成后删除暂存行。
 - 失败语义：无效 URL 计为失败；元数据或标签失败不阻止书签导入（`crawl_status`/`tagging_status` 记为 failure）。
+- 断链恢复：自链式任务（`browser`、`embed`、`previews`、`regenerate`）若某次运行被运行时终止（CPU/内存/时长上限），不会执行任何清理代码，消息在 `max_retries` 后被丢弃，任务停在 `running`。每小时 cron 的看门狗会重新入队超过 75 分钟（1 小时最长限流退避 + 15 分钟）未更新的 `pending`/`running` 任务（浏览器导入须已开始）；以 `updated_at` 条件更新认领，避免重复入队。任务从 D1 断点继续。
 
 ### 9.7 客户端搜索与缩略图（规格 1.3 补充）
 

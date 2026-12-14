@@ -6,7 +6,7 @@ import { createContext } from "../src/trpc/context";
 import { appRouter } from "../src/trpc/router";
 import { sha256Hex } from "../src/auth/api-key";
 import { handleImportBatch } from "../src/queue/import-consumer";
-import { isRateLimitError } from "../src/import/browser-import-job";
+import { BROWSER_IMPORT_PACE_SECONDS, BROWSER_IMPORT_PER_RUN, isRateLimitError } from "../src/import/browser-import-job";
 
 let seq = 0;
 type Item = { url: string; title: string | null; addedAt: number | null; folders: string[] };
@@ -159,11 +159,14 @@ describe("browser import job", () => {
 
     const run1 = await runQueued(t);
     expect(run1.queued.delaySeconds).toBeUndefined();
-    expect(t.sent[0]!.delaySeconds).toBe(15); // paced continuation
-    expect(t.aiCalls).toHaveLength(5);
-    await runQueued(t);
-    await runQueued(t);
-    expect(t.sent).toHaveLength(0);
+    expect(t.sent[0]!.delaySeconds).toBe(BROWSER_IMPORT_PACE_SECONDS); // paced continuation
+    expect(t.aiCalls).toHaveLength(BROWSER_IMPORT_PER_RUN);
+    let runs = 1;
+    while (t.sent.length) {
+      await runQueued(t);
+      runs++;
+    }
+    expect(runs).toBe(Math.ceil(items.length / BROWSER_IMPORT_PER_RUN));
 
     const job = await env.DB.prepare("SELECT status, total, imported, skipped, failed, processed FROM import_jobs WHERE id = ?").bind(jobId).first();
     expect(job).toEqual({ status: "success", total: 12, imported: 11, skipped: 0, failed: 1, processed: 12 });
@@ -214,6 +217,24 @@ describe("browser import job", () => {
     expect(t.aiCalls).toHaveLength(0);
     const [bm] = await bookmarksOf(u.userId);
     expect(bm).toMatchObject({ title: "Offline page", crawl_status: "failure", tagging_status: null, tags: "Old:human" });
+  });
+
+  it("undated items (Safari) share the start time minus seq, so the list keeps the file's order", async () => {
+    const u = await seedUser("undated", { model: false });
+    const t = testEnv();
+    const c = await caller(t.e, u.apiKey);
+    const jobId = await upload(c, [
+      { url: "https://example.com/u-first", title: "First", addedAt: null, folders: [] },
+      { url: "https://example.com/u-dated", title: "Dated", addedAt: 1_400_000_000_000, folders: [] },
+      { url: "https://example.com/u-third", title: "Third", addedAt: null, folders: [] },
+    ]);
+    await c.imports.startBrowserImport({ jobId });
+    const { started_at } = (await env.DB.prepare("SELECT started_at FROM import_jobs WHERE id = ?").bind(jobId).first<{ started_at: number }>())!;
+    await runQueued(t);
+    const byUrl = Object.fromEntries((await bookmarksOf(u.userId)).map((b) => [b.canonical_url, b.created_at]));
+    expect(byUrl["https://example.com/u-first"]).toBe(started_at - 0);
+    expect(byUrl["https://example.com/u-dated"]).toBe(1_400_000_000_000);
+    expect(byUrl["https://example.com/u-third"]).toBe(started_at - 2);
   });
 
   it("a rate-limited model pauses with a doubling delay and loses nothing", async () => {

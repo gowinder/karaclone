@@ -10,7 +10,8 @@
 //   items: [{ url, title, addedAt (ms or null), folders: [names, outermost first] }],
 //   folderCount, skipped: { nonWeb, duplicates }
 // }
-// - Browser root folders (bookmarks bar / toolbar / menu / other / mobile) give no tag.
+// - Browser root folders (bookmarks bar / toolbar / menu / other / mobile, Safari's
+//   top-level Favorites) give no tag.
 // - Only http(s) links are kept; duplicate URLs keep the first copy and merge folders.
 // - ICON data URIs and other attributes are ignored.
 export const MAX_BROWSER_IMPORT_ITEMS = 5000;
@@ -60,7 +61,10 @@ function parseNetscapeBookmarks(html) {
     if (m[2] !== undefined) {
       var name = text(m[2]).slice(0, MAX_NAME);
       var topLevel = stack.length <= 1;
-      var isRoot = /PERSONAL_TOOLBAR_FOLDER|UNFILED_BOOKMARKS_FOLDER/i.test(m[1]) ||
+      // Safari puts its root folders outside any <DL>; its bookmarks bar is "Favorites".
+      // Only there, so a user's own "Favourites" folder one level down keeps its tag.
+      var safariBar = stack.length === 0 && /^favou?rites$/i.test(name);
+      var isRoot = /PERSONAL_TOOLBAR_FOLDER|UNFILED_BOOKMARKS_FOLDER/i.test(m[1]) || safariBar ||
         (topLevel && ROOT_NAMES.hasOwnProperty(name.toLowerCase()));
       pending = isRoot ? "" : name;
     } else if (m[4] !== undefined) {

@@ -15,6 +15,7 @@ const nodeTests = [
   "test/replay-final-store.test.ts",
   "test/extension-store-content-binding.test.ts",
   "test/netscape-parser.test.ts",
+  "test/zip-reader.test.ts",
 ];
 
 export default defineConfig({
