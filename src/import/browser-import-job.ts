@@ -8,8 +8,11 @@
 //   saved → done:    fetch page metadata, tag with the user's chat model (enrichBookmark;
 //                    no model → untagged), index for semantic search.
 // Pacing: BROWSER_IMPORT_PER_RUN items per run, then re-enqueue after
-// BROWSER_IMPORT_PACE_SECONDS (≈20 LLM calls/min; one queue message per 5 bookmarks keeps
-// within the Queues free plan's 10k operations/day). A rate-limited model (429, Workers AI
+// BROWSER_IMPORT_PACE_SECONDS (≈20 LLM calls/min; one queue message per 3 bookmarks keeps a
+// 5,000-item import near 5k of the Queues free plan's 10k operations/day). Runs are kept
+// small because a run of 5 measured ~50 ms CPU against the free plan's 10 ms, and a run the
+// runtime kills never re-enqueues: the hourly watchdog (src/queue/import-watchdog.ts)
+// re-drives a job whose chain broke. A rate-limited model (429, Workers AI
 // capacity/allocation errors) pauses the job with a doubling delay instead of failing items.
 import { canonicalizeUrl } from "../url/canonicalize.js";
 import { fetchPageMeta } from "../bookmarks/page-meta.js";
@@ -17,10 +20,10 @@ import { enrichBookmark } from "../queue/consumer.js";
 import { indexBookmarkQuietly } from "../search/semantic.js";
 import { intranetTagStatements, isIntranetUrl } from "../url/intranet.js";
 
-export const BROWSER_IMPORT_PER_RUN = 5;
-export const BROWSER_IMPORT_PACE_SECONDS = 15;
+export const BROWSER_IMPORT_PER_RUN = 3;
+export const BROWSER_IMPORT_PACE_SECONDS = 9;
 const MIN_BACKOFF_SECONDS = 60;
-const MAX_BACKOFF_SECONDS = 3600;
+export const MAX_BACKOFF_SECONDS = 3600;
 
 export type BrowserImportMessage = {
   jobId: string;
@@ -88,7 +91,13 @@ function setItem(db: D1Database, jobId: string, seq: number, status: string, boo
 }
 
 /** pending → saved | skipped | failed */
-async function saveItem(db: D1Database, jobId: string, userId: string, item: ItemRow): Promise<string | null> {
+async function saveItem(
+  db: D1Database,
+  jobId: string,
+  userId: string,
+  item: ItemRow,
+  startedAt: number | null,
+): Promise<string | null> {
   let canonical: string;
   try {
     canonical = canonicalizeUrl(item.url);
@@ -107,7 +116,10 @@ async function saveItem(db: D1Database, jobId: string, userId: string, item: Ite
     return null;
   }
   const id = crypto.randomUUID();
-  const createdAt = item.added_at && item.added_at > 0 && item.added_at <= now ? item.added_at : now;
+  // Undated items (Safari writes no ADD_DATE) share the import's start time, minus seq ms so
+  // the list keeps the file's order instead of the order the queue runs reached them.
+  const createdAt =
+    item.added_at && item.added_at > 0 && item.added_at <= now ? item.added_at : Math.min(startedAt ?? now, now) - item.seq;
   const title = item.title?.trim() || null;
   await db.batch([
     db
@@ -185,6 +197,9 @@ export async function runBrowserImportJob(
   const { jobId, userId } = message;
   await db.prepare("UPDATE import_jobs SET status = 'running', error = NULL, updated_at = ? WHERE id = ?").bind(Date.now(), jobId).run();
 
+  const job = await db.prepare("SELECT started_at FROM import_jobs WHERE id = ?").bind(jobId).first<{ started_at: number | null }>();
+  const startedAt = job?.started_at ?? null;
+
   const batch = await db
     .prepare(
       "SELECT seq, url, title, added_at, folders, status, bookmark_id FROM import_items WHERE job_id = ? AND status IN ('pending', 'saved') ORDER BY seq LIMIT ?",
@@ -194,7 +209,7 @@ export async function runBrowserImportJob(
 
   for (const item of batch.results ?? []) {
     let bookmarkId = item.bookmark_id;
-    if (item.status === "pending") bookmarkId = await saveItem(db, jobId, userId, item);
+    if (item.status === "pending") bookmarkId = await saveItem(db, jobId, userId, item, startedAt);
     if (!bookmarkId) {
       await writeProgress(db, jobId);
       continue;

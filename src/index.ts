@@ -23,6 +23,7 @@ import { handleAssetUpload, handleAssetGet } from "./http/assets.js";
 import { handleDashboard } from "./http/dashboard.js";
 import { handleDlqBatch } from "./queue/dlq.js";
 import { runCronInvocation } from "./queue/cron.js";
+import { redriveStalledImportJobs } from "./queue/import-watchdog.js";
 
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -144,6 +145,11 @@ export default {
   },
 
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
-    await runCronInvocation(env.DB, env.ENRICHMENT_QUEUE, env.PHASE0_CAPTURE === "true");
+    try {
+      await runCronInvocation(env.DB, env.ENRICHMENT_QUEUE, env.PHASE0_CAPTURE === "true");
+    } finally {
+      // Independent of the enrichment re-drive: a failure there must not leave imports stalled.
+      await redriveStalledImportJobs(env.DB, env.IMPORT_QUEUE);
+    }
   },
 } satisfies ExportedHandler<Env>;

@@ -44,6 +44,37 @@ describe("parseNetscapeBookmarks", () => {
     expect(parse("").items).toEqual([]);
   });
 
+  it("reads a Safari export: root Favorites / Bookmarks Menu give no tag, no dates, feed links skipped", () => {
+    // Safari's root folders sit outside any <DL> and its links carry no ADD_DATE.
+    const html = `<!DOCTYPE NETSCAPE-Bookmark-file-1>
+<HTML><TITLE>Bookmarks</TITLE><H1>Bookmarks</H1>
+<DT><H3>Favorites</H3>
+<DL><p>
+  <DT><A HREF="https://s.test/bar">On the bar</A>
+  <DT><H3>Favourites</H3>
+  <DL><p><DT><A HREF="https://s.test/own-fav">My own favourites folder</A></DL><p>
+  <DT><H3>Work</H3>
+  <DL><p>
+    <DT><H3>Favourites</H3>
+    <DL><p><DT><A HREF="https://s.test/nested">Nested fav</A></DL><p>
+  </DL><p>
+</DL><p>
+<DT><H3>Bookmarks Menu</H3>
+<DL><p><DT><A HREF="https://s.test/menu">In the menu</A></DL><p>
+<DT><H3>News</H3>
+<DL><p><DT><A HREF="feed://s.test/rss">A feed</A><DT><A HREF="https://s.test/news">News site</A></DL><p>
+</HTML>`;
+    const r = parse(html);
+    expect(r.items).toEqual([
+      { url: "https://s.test/bar", title: "On the bar", addedAt: null, folders: [] },
+      { url: "https://s.test/own-fav", title: "My own favourites folder", addedAt: null, folders: ["Favourites"] },
+      { url: "https://s.test/nested", title: "Nested fav", addedAt: null, folders: ["Work", "Favourites"] },
+      { url: "https://s.test/menu", title: "In the menu", addedAt: null, folders: [] },
+      { url: "https://s.test/news", title: "News site", addedAt: null, folders: ["News"] },
+    ]);
+    expect(r.skipped).toEqual({ nonWeb: 1, duplicates: 0 });
+  });
+
   it("is safe to embed in the dashboard's template literal and script tag", () => {
     expect(NETSCAPE_PARSER_JS).not.toContain("${");
     expect(NETSCAPE_PARSER_JS).not.toContain("`");

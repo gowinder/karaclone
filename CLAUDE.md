@@ -53,9 +53,12 @@ The usual pattern for tRPC tests: seed a user plus an `api_keys` row (with `sha2
 
 **Browser bookmark import (`src/import/`, spec §9.6)**: Settings → "Import from browser" takes a Chrome, Edge, Firefox or Safari bookmarks HTML export.
 - **Parsing happens in the browser:** server-side parsing of a large file risks the 10 ms CPU limit. `NETSCAPE_PARSER_JS` is the parser's source as a string. The dashboard embeds it verbatim, and `test/netscape-parser.test.ts` runs the same string with `new Function`. That test is in the node project, because workerd forbids eval. Keep the string ES5 with no `${` or backticks.
+- **Safari zip:** `ZIP_READER_JS` (`src/import/zip.ts`) unzips Safari's export in the browser and decompresses only the bookmarks HTML, never its other files (passwords, history). Same string-embed rules; tested in `test/zip-reader.test.ts` (node project).
 - **Upload:** the dashboard sends chunks of 200 items through `imports.addBrowserImportItems` into the D1 staging table `import_items`. `import_items.status` (pending → saved → done) is the per-item checkpoint.
-- **Processing:** the `browser` job handles 5 items per queue run, then re-enqueues itself with `delaySeconds: 15`. If the model is rate-limited (`isRateLimitError`), it pauses with a doubling delay instead of failing items.
+- **Processing:** the `browser` job handles 3 items per queue run, then re-enqueues itself with `delaySeconds: 9`. If the model is rate-limited (`isRateLimitError`), it pauses with a doubling delay instead of failing items.
 - **Mapping:** folders become `human` tags, and `ADD_DATE` becomes `created_at`.
+
+**Stalled-job watchdog (`src/queue/import-watchdog.ts`)**: the `browser`, `embed`, `previews` and `regenerate` jobs re-enqueue themselves after each run. If the runtime kills a run (CPU, memory or wall-time limit), none of our code runs and the chain silently breaks, with the job stuck at `running`. The hourly cron re-drives jobs untouched for more than 75 minutes (the longest rate-limit backoff plus a margin).
 
 **Client search and thumbnails (spec §9.7)**: `bookmarks.searchBookmarks` (`src/search/app-search.ts`) is keyword-only over D1, with a subset of Karakeep's query language (`#tag`, `is:fav`, `url:`, `after:`…). Semantic modes are refused, as upstream does when semantic search is off. Thumbnails are `og:image` URLs stored in `bookmark_links.image_url` and sent as `content.imageUrl`; images are not downloaded. The `previews` maintenance job backfills them.
 

@@ -5,6 +5,7 @@
 
 import { DEFAULT_LOCALE, LOCALES } from "../i18n/index.js";
 import { MAX_BROWSER_IMPORT_ITEMS, NETSCAPE_PARSER_JS } from "../import/netscape.js";
+import { ZIP_READER_JS } from "../import/zip.js";
 
 // Locales are embedded as a JS literal; "<" is escaped so a translation can never close the <script>.
 const I18N_JSON = JSON.stringify(LOCALES).replace(/</g, "\\u003c");
@@ -674,7 +675,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
             <h3 style="font-size:13px;margin:22px 0 6px" data-i18n="bimport.title"></h3>
             <p class="p-desc" style="margin-bottom:10px" data-i18n="bimport.desc"></p>
             <div class="field">
-              <input id="bimport-file" type="file" accept=".html,.htm,text/html" data-i18n-title="bimport.choose">
+              <input id="bimport-file" type="file" accept=".html,.htm,.zip,text/html,application/zip" data-i18n-title="bimport.choose">
             </div>
             <div class="muted" id="bimport-preview" style="font-size:12.5px;margin-bottom:10px"></div>
             <button type="button" id="bimport-submit" class="btn block" data-i18n="bimport.submit" disabled></button>
@@ -2010,6 +2011,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
   // ---- 浏览器书签导入（Netscape 书签文件；在浏览器内解析，分块上传）----
   ${NETSCAPE_PARSER_JS}
+  ${ZIP_READER_JS}
   var BIMPORT_MAX = ${MAX_BROWSER_IMPORT_ITEMS};
   var BIMPORT_CHUNK = 200;
   var bimport = null; // { fileName, items, folderCount, skipped }
@@ -2022,10 +2024,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     submit.disabled = true;
     preview.textContent = "";
     if (!file) return;
-    var reader = new FileReader();
-    reader.onload = function () {
+    var errBox = document.getElementById("bimport-error");
+    function showParsed(html, fileName) {
       var parsed;
-      try { parsed = parseNetscapeBookmarks(String(reader.result || "")); }
+      try { parsed = parseNetscapeBookmarks(html); }
       catch (err) { parsed = { items: [], folderCount: 0, skipped: { nonWeb: 0, duplicates: 0 } }; }
       if (!parsed.items.length) {
         document.getElementById("bimport-error").textContent = tr("bimport.noneFound");
@@ -2039,11 +2041,30 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         parsed.items = parsed.items.slice(0, BIMPORT_MAX);
       }
       preview.textContent = lines.join(" · ");
-      bimport = { fileName: file.name || "bookmarks.html", items: parsed.items };
+      bimport = { fileName: fileName, items: parsed.items };
       submit.disabled = false;
-    };
-    reader.onerror = function () { document.getElementById("bimport-error").textContent = tr("bimport.readFailed"); };
-    reader.readAsText(file);
+    }
+    var reader = new FileReader();
+    reader.onerror = function () { errBox.textContent = tr("bimport.readFailed"); };
+    // A zip (Safari's "Export Browsing Data") is opened here; only its bookmarks HTML is read.
+    if (/[.]zip$/i.test(file.name || "") || file.type === "application/zip") {
+      reader.onload = function () {
+        readBookmarksFromZip(reader.result).then(function (r) {
+          var inner = r.name.split("/").pop();
+          showParsed(r.html, (file.name || "bookmarks.zip") + " › " + inner);
+        }, function (err) {
+          var code = err && err.message;
+          errBox.textContent = code === "nohtml" ? tr("bimport.zip.nohtml")
+            : code === "toolarge" ? tr("bimport.zip.toolarge")
+            : code === "unsupported" ? tr("bimport.zip.unsupported")
+            : tr("bimport.readFailed");
+        });
+      };
+      reader.readAsArrayBuffer(file);
+    } else {
+      reader.onload = function () { showParsed(String(reader.result || ""), file.name || "bookmarks.html"); };
+      reader.readAsText(file);
+    }
   });
   document.getElementById("bimport-submit").addEventListener("click", async function () {
     if (!bimport) return;
