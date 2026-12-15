@@ -10,9 +10,10 @@
 // Pacing: BROWSER_IMPORT_PER_RUN items per run, then re-enqueue after
 // BROWSER_IMPORT_PACE_SECONDS (≈20 LLM calls/min; one queue message per 3 bookmarks keeps a
 // 5,000-item import near 5k of the Queues free plan's 10k operations/day). Runs are kept
-// small because a run of 5 measured ~50 ms CPU against the free plan's 10 ms, and a run the
-// runtime kills never re-enqueues: the hourly watchdog (src/queue/import-watchdog.ts)
-// re-drives a job whose chain broke. A rate-limited model (429, Workers AI
+// small to stay near the free plan's 10 ms CPU (runs of 3 measured ~100 ms while the LLM
+// key's PBKDF2 ran per item; it is now cached, see src/auth/secret-box.ts). A run the
+// runtime kills (exceededCpu) never re-enqueues: the hourly watchdog
+// (src/queue/import-watchdog.ts) re-drives a job whose chain broke. A rate-limited model (429, Workers AI
 // capacity/allocation errors) pauses the job with a doubling delay instead of failing items.
 import { canonicalizeUrl } from "../url/canonicalize.js";
 import { fetchPageMeta } from "../bookmarks/page-meta.js";

@@ -86,7 +86,7 @@ The usual pattern for tRPC tests: seed a user plus an `api_keys` row (with `sha2
 2. Add a migration that widens the `user_llm_config` CHECK; SQLite needs a table rebuild, see `0013`.
 3. Add it to the dashboard's `PROVIDER_META`, and add an `ai.provider.<id>` string to each locale.
 
-**LLM config**: per-user provider configs. API keys are encrypted at rest with `src/auth/secret-box.ts`, using the `LLM_CONFIG_KEY` secret. `AI_MODEL` in `wrangler.jsonc` is locked; do not change it.
+**LLM config**: per-user provider configs. API keys are encrypted at rest with `src/auth/secret-box.ts`, using the `LLM_CONFIG_KEY` secret. Its PBKDF2 derivation costs more than the whole 10 ms CPU budget, so the derived key is cached per isolate; don't remove the cache. `AI_MODEL` in `wrangler.jsonc` is locked; do not change it.
 
 **User settings**: `users.settings` / `users.updateSettings` keep only the user's overrides, as JSON in `user_settings`, merged over the defaults in `src/trpc/routers/users.ts`. A new upstream setting therefore needs no migration. The time zone is validated with `Intl`; the user's name is stored as given, because ICU maps some current names to old aliases (Asia/Kolkata → Asia/Calcutta). The dashboard renders dates in that zone (`userTz`).
 

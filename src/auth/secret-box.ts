@@ -12,7 +12,23 @@ function hexToBytes(hex: string): Uint8Array {
   return out;
 }
 
-async function deriveKey(secret: string): Promise<CryptoKey> {
+// PBKDF2 with 100k iterations costs ~13-30 ms CPU, more than the free plan's 10 ms per
+// invocation; it ran once per decrypt, i.e. per bookmark tagged, and got import runs
+// killed (exceededCpu). The secret is fixed per deployment, so derive once per isolate.
+// A failed derivation is not cached.
+const keyCache = new Map<string, Promise<CryptoKey>>();
+
+function deriveKey(secret: string): Promise<CryptoKey> {
+  let key = keyCache.get(secret);
+  if (!key) {
+    key = deriveKeyUncached(secret);
+    key.catch(() => keyCache.delete(secret));
+    keyCache.set(secret, key);
+  }
+  return key;
+}
+
+async function deriveKeyUncached(secret: string): Promise<CryptoKey> {
   const keyMaterial = await crypto.subtle.importKey("raw", encoder.encode(secret), "PBKDF2", false, ["deriveKey"]);
   return crypto.subtle.deriveKey(
     { name: "PBKDF2", hash: "SHA-256", salt: encoder.encode("karaclone-llm-config"), iterations: 100_000 },
