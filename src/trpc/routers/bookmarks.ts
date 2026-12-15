@@ -5,17 +5,23 @@ import {
   zGetBookmarksRequestSchema,
   zGetBookmarksResponseSchema,
   zNewBookmarkRequestSchema,
+  zSearchBookmarksCursor,
+  zSearchBookmarksRequestSchema,
 } from "../../contracts/bookmarks.js";
+import { parseQuery, searchBookmarkIds } from "../../search/app-search.js";
+import { TRPCError } from "@trpc/server";
 import {
   createBookmark as serviceCreate,
   getBookmarks as serviceList,
+  getBookmarksByIds,
   getReadingProgress,
   updateReadingProgress,
   type ServiceBookmark,
 } from "../../bookmarks/service.js";
 import { renderReaderHtml } from "../../bookmarks/reader-html.js";
+import { removeFromIndexQuietly } from "../../search/semantic.js";
 
-function toContractBookmark(bm: ServiceBookmark): z.infer<typeof zBookmarkSchema> {
+export function toContractBookmark(bm: ServiceBookmark): z.infer<typeof zBookmarkSchema> {
   return {
     id: bm.id,
     firstCreatedAt: bm.createdAt,
@@ -38,7 +44,7 @@ function toContractBookmark(bm: ServiceBookmark): z.infer<typeof zBookmarkSchema
       url: bm.canonicalUrl,
       title: bm.title ?? bm.canonicalUrl,
       description: bm.description,
-      imageUrl: null,
+      imageUrl: bm.imageUrl,
       imageAssetId: null,
       screenshotAssetId: null,
       pdfAssetId: null,
@@ -97,7 +103,11 @@ export const bookmarksRouter = router({
       const result = await serviceList(ctx.env.DB, ctx.user.id, {
         limit: input.limit ?? 20,
         cursor: input.cursor ?? null,
-        archived: input.archived ?? false,
+        // Omitted → archived and unarchived (upstream). The app's home sends false; its tag
+        // screen omits it when archiveDisplayBehaviour is "show".
+        archived: input.archived,
+        favourited: input.favourited,
+        tagId: input.tagId,
         sortOrder: input.sortOrder ?? "desc",
       });
       return {
@@ -106,66 +116,38 @@ export const bookmarksRouter = router({
       };
     }),
 
+  searchBookmarks: protectedProcedure
+    .input(zSearchBookmarksRequestSchema)
+    .output(z.object({ bookmarks: z.array(zBookmarkSchema), nextCursor: zSearchBookmarksCursor.nullable() }))
+    .query(async ({ input, ctx }) => {
+      if (input.searchMode !== "fts") {
+        // upstream's answer when semantic search is not enabled (clientConfig: semanticSearchEnabled false)
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Semantic search is not enabled on this server" });
+      }
+      const limit = input.limit ?? 20;
+      const offset = input.cursor?.offset ?? 0;
+      const ids = await searchBookmarkIds(ctx.env.DB, ctx.user.id, parseQuery(input.text), input.sortOrder);
+      const pageIds = ids.slice(offset, offset + limit);
+      const bookmarks = await getBookmarksByIds(ctx.env.DB, ctx.user.id, pageIds);
+      return {
+        bookmarks: bookmarks.map(toContractBookmark),
+        nextCursor: offset + limit < ids.length ? { ver: 1 as const, offset: offset + limit } : null,
+      };
+    }),
+
   getBookmark: protectedProcedure
     .input(z.object({ bookmarkId: z.string(), includeContent: z.boolean().optional().default(false) }))
     .output(zBookmarkSchema)
     .query(async ({ input, ctx }) => {
-      const row = await ctx.env.DB.prepare("SELECT * FROM bookmarks WHERE id = ? AND user_id = ?")
-        .bind(input.bookmarkId, ctx.user.id)
-        .first<{
-          id: string;
-          user_id: string;
-          canonical_url: string;
-          title: string | null;
-          note: string | null;
-          summary: string | null;
-          archived: number;
-          favourited: number;
-          source: string | null;
-          crawl_status: string | null;
-          tagging_status: string | null;
-          created_at: number;
-          modified_at: number | null;
-        }>();
-      if (!row) throw new Error("BOOKMARK_NOT_FOUND");
-      const bm: ServiceBookmark = {
-        id: row.id,
-        userId: row.user_id,
-        canonicalUrl: row.canonical_url,
-        title: row.title,
-        note: row.note,
-        summary: row.summary,
-        archived: row.archived === 1,
-        favourited: row.favourited === 1,
-        source: row.source as "api" | "web" | "cli" | "mobile" | "extension" | "singlefile" | "rss" | "import" | null,
-        crawlStatus: row.crawl_status as "pending" | "success" | "failure" | null,
-        taggingStatus: row.tagging_status as "pending" | "success" | "failure" | null,
-        tags: [],
-        createdAt: new Date(row.created_at),
-        modifiedAt: row.modified_at === null ? null : new Date(row.modified_at),
-        description: null,
-        favicon: null,
-      };
-      const tagRows = await ctx.env.DB.prepare(
-        `SELECT t.id, t.name, bt.attached_by
-         FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id
-         WHERE bt.bookmark_id = ?
-         ORDER BY bt.attached_at ASC, t.name ASC`,
-      )
-        .bind(input.bookmarkId)
-        .all<{ id: string; name: string; attached_by: string }>();
-      bm.tags = (tagRows.results ?? []).map((r) => ({
-        id: r.id,
-        name: r.name,
-        attachedBy: r.attached_by as "ai" | "human",
-      }));
+      const [bm] = await getBookmarksByIds(ctx.env.DB, ctx.user.id, [input.bookmarkId]);
+      if (!bm) throw new Error("BOOKMARK_NOT_FOUND");
       const contract = toContractBookmark(bm);
       if (input.includeContent && contract.content.type === "link") {
         contract.content.htmlContent = renderReaderHtml({
           title: bm.title,
           url: bm.canonicalUrl,
           summary: bm.summary,
-        });
+        }, ctx.locale);
       }
       return contract;
     }),
@@ -182,8 +164,10 @@ export const bookmarksRouter = router({
         ctx.env.DB.prepare("DELETE FROM bookmark_tags WHERE bookmark_id = ?").bind(input.bookmarkId),
         ctx.env.DB.prepare("DELETE FROM bookmark_links WHERE id = ?").bind(input.bookmarkId),
         ctx.env.DB.prepare("DELETE FROM enrichment_jobs WHERE bookmark_id = ?").bind(input.bookmarkId),
+        ctx.env.DB.prepare("DELETE FROM bookmark_embeddings WHERE bookmark_id = ?").bind(input.bookmarkId),
         ctx.env.DB.prepare("DELETE FROM bookmarks WHERE id = ?").bind(input.bookmarkId),
       ]);
+      await removeFromIndexQuietly(ctx.env, [input.bookmarkId]);
       return { success: true };
     }),
 
@@ -240,55 +224,8 @@ export const bookmarksRouter = router({
           .run();
       }
 
-      const updated = await ctx.env.DB.prepare("SELECT * FROM bookmarks WHERE id = ? AND user_id = ?")
-        .bind(input.bookmarkId, ctx.user.id)
-        .first<{
-          id: string;
-          user_id: string;
-          canonical_url: string;
-          title: string | null;
-          note: string | null;
-          summary: string | null;
-          archived: number;
-          favourited: number;
-          source: string | null;
-          crawl_status: string | null;
-          tagging_status: string | null;
-          created_at: number;
-          modified_at: number | null;
-        }>();
-      if (!updated) throw new Error("BOOKMARK_NOT_FOUND");
-      const bm: ServiceBookmark = {
-        id: updated.id,
-        userId: updated.user_id,
-        canonicalUrl: updated.canonical_url,
-        title: updated.title,
-        note: updated.note,
-        summary: updated.summary,
-        archived: updated.archived === 1,
-        favourited: updated.favourited === 1,
-        source: updated.source as "api" | "web" | "cli" | "mobile" | "extension" | "singlefile" | "rss" | "import" | null,
-        crawlStatus: updated.crawl_status as "pending" | "success" | "failure" | null,
-        taggingStatus: updated.tagging_status as "pending" | "success" | "failure" | null,
-        tags: [],
-        createdAt: new Date(updated.created_at),
-        modifiedAt: updated.modified_at === null ? null : new Date(updated.modified_at),
-        description: null,
-        favicon: null,
-      };
-      const tagRows = await ctx.env.DB.prepare(
-        `SELECT t.id, t.name, bt.attached_by
-         FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id
-         WHERE bt.bookmark_id = ?
-         ORDER BY bt.attached_at ASC, t.name ASC`,
-      )
-        .bind(input.bookmarkId)
-        .all<{ id: string; name: string; attached_by: string }>();
-      bm.tags = (tagRows.results ?? []).map((r) => ({
-        id: r.id,
-        name: r.name,
-        attachedBy: r.attached_by as "ai" | "human",
-      }));
+      const [bm] = await getBookmarksByIds(ctx.env.DB, ctx.user.id, [input.bookmarkId]);
+      if (!bm) throw new Error("BOOKMARK_NOT_FOUND");
       return toContractBookmark(bm);
     }),
 

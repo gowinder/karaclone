@@ -1,8 +1,8 @@
 # KaraClone 产品与技术规格
 
 文档状态：已审核修订，可用于生成分阶段实施 Plan；完整实现以 Phase 0 Go 为前置条件  
-规格版本：1.1  
-日期：2026-09-02  
+规格版本：1.3  
+日期：2026-09-02（1.2 修订：2026-12-11，新增 §12.4 面板语义搜索；1.3 修订：2026-12-11，新增 §9.6 浏览器书签导入）  
 项目名称：KaraClone  
 上游基线：Karakeep `5a2f009e2f6d266087f2f3f527e6e384cefd6de4`（2026-08-31）  
 目标移动端：Karakeep Mobile 1.11.0  
@@ -80,8 +80,8 @@ KaraClone 不是 Karakeep 完整服务端的移植，也不承诺兼容未来任
 - PDF 解析、PDF 转图和 OCR。
 - YouTube 或其他视频下载。
 - 阅读器模式、全文离线阅读和高亮编辑。
-- RSS、Webhook、规则引擎、导入、备份 Worker、公共列表和协作列表。
-- Meilisearch、Vectorize、Embedding 和语义搜索。
+- RSS、Webhook、规则引擎、备份 Worker、公共列表和协作列表；§9.6 浏览器书签文件导入之外的导入。
+- Meilisearch，以及面向官方客户端的 Vectorize、Embedding 和语义搜索（精简 Web UI 的可选语义搜索见 §12.4，规格 1.2 新增）。
 - 原 Karakeep NextAuth、服务端渲染和原数据库包。
 - KV 业务缓存和 R2 对象存储。
 - 与 Karakeep 搜索排序、抓取结果或 AI 模型行为逐项一致。
@@ -343,6 +343,26 @@ D1 必须对 `(user_id, canonical_url)` 建立唯一约束。
 - 删除必须级联删除 link、人工/AI 标签关联、搜索文档、阅读进度和任务记录。
 - 删除不得删除仍被其他书签使用的 tag。
 
+### 9.6 浏览器书签导入（规格 1.3 新增，仅面板）
+
+- 范围：精简 Web UI 导入浏览器导出的书签文件（Netscape 书签格式，Chrome、Edge、Firefox、Safari 通用）。KaraClone 专有 procedure：`imports.createBrowserImport`、`addBrowserImportItems`、`startBrowserImport`、`deleteImportJob`，不属于 Karakeep 协议。
+- 解析在浏览器内完成：大文件在 Worker 内解析可能超过免费层每次 10 ms CPU。面板按每块 200 条上传到 D1 暂存表 `import_items`，单次导入最多 5,000 条（Vectorize 免费层约 4,800 条向量）。
+- Safari 导出 zip：面板也接受 Safari“导出浏览数据”生成的 zip，在浏览器内解压（`DecompressionStream`），只解压其中的书签 HTML（优先 `Bookmarks.html`，忽略 `__MACOSX/` 和 `._*`）；`Passwords.csv`、`History.json` 等其他文件既不解压也不上传。书签文件解压后上限 20 MB；不支持加密、ZIP64 和 store/deflate 以外的压缩方式。
+- 映射：只接受 http(s) 链接（`feed:`、`javascript:`、`file:` 等计为跳过）；标题取自文件；`ADD_DATE` 作为 `created_at`，无日期（Safari）时取任务开始时间减去序号毫秒，以保持文件顺序；文件夹名作为 `human` 标签（浏览器根文件夹不生成标签，包括 Safari 位于任何 `<DL>` 之外的“Favorites”；嵌套文件夹每层一个标签）。URL 规范化与去重同 §9.4；已存在的书签计为“跳过”，但会附加文件夹标签。
+- 处理：队列任务（`import_jobs.kind = 'browser'`）每次处理 3 条：写入书签 → 抓取元数据 → 用户所选对话模型打标签（未选择模型则不打标签）→ 语义索引；每批之后延迟 9 秒重新入队（约每分钟 20 次 LLM 调用，每 3 条书签 1 条队列消息，5,000 条约 5,000 次操作，控制在 Queues 免费层每日 10,000 次操作内；批量保持较小以接近免费层每次 10 ms CPU）。模型限流（429、Workers AI 容量或每日额度）时暂停并按 60 秒起倍增、最长 1 小时的延迟重试，不丢失进度。`import_items.status` 是逐条断点；完成后删除暂存行。
+- 失败语义：无效 URL 计为失败；元数据或标签失败不阻止书签导入（`crawl_status`/`tagging_status` 记为 failure）。
+- CPU：LLM API key 解密使用的 PBKDF2（10 万次迭代，约 13–30 ms CPU）按 isolate 缓存派生结果，不再每条书签执行一次（此前导入运行约 100 ms CPU，并因 `exceededCpu` 被终止）。
+- 断链恢复：自链式任务（`browser`、`embed`、`previews`、`regenerate`）若某次运行被运行时终止（CPU/内存/时长上限），不会执行任何清理代码，消息在 `max_retries` 后被丢弃，任务停在 `running`。每小时 cron 的看门狗会重新入队超过 75 分钟（1 小时最长限流退避 + 15 分钟）未更新的 `pending`/`running` 任务（浏览器导入须已开始）；以 `updated_at` 条件更新认领，避免重复入队。任务从 D1 断点继续。
+
+### 9.7 客户端搜索与缩略图（规格 1.3 补充）
+
+- `bookmarks.searchBookmarks`：输入/输出同上游（`text`、`limit`、`cursor = {ver:1, offset}`、`sortOrder = relevance|asc|desc`、`searchMode`、`includeContent`）。只支持 `searchMode = fts`；其他模式返回 `BAD_REQUEST`（与上游未开启语义搜索时一致；`clientConfig.search.semanticSearchEnabled` 仍为 `false`，语义搜索仅限面板，见 §12.4）。
+- 关键词在 D1 中匹配标题、URL、简介、备注、AI 摘要和标签名，多个词为 AND；拉丁字母词按词首匹配。支持上游查询语法的子集：引号短语、`#标签`/`tag:`、`is:fav`、`is:archived`、`is:tagged`、`url:`、`after:`/`before:`（YYYY-MM-DD，UTC），前缀 `-`/`!` 取反；`and`/`or` 被忽略，不支持括号。相关度：标题 4、标签 3、简介/摘要 2、备注/URL 1，同分按时间新→旧。单次最多考虑 1,000 条候选。
+- 缩略图：抓取元数据时读取 `og:image`（及 `twitter:image`），以绝对 http(s) URL 存入 `bookmark_links.image_url`，作为 `content.imageUrl` 返回。只保存 URL，不下载图片（不使用资产存储）。从 Karakeep 导入时保留源书签的 `imageUrl`。
+- 维护任务“刷新网页预览”（`import_jobs.kind = 'previews'`）：为已有书签重新抓取页面，补齐预览图及空的简介/图标，不修改标题、标签和备注；每次 5 条，断点续跑。
+- 内网链接：`localhost`、私有/本地 IP（10/8、127/8、172.16/12、192.168/16、169.254/16、100.64/10、IPv6 回环/ULA/链路本地）、单标签主机名（如 `nas`）以及 `.local`、`.lan`、`.internal`、`.home.arpa` 等局域网后缀。Worker 无法访问这些地址，因此保存、导入和“刷新网页预览”均不抓取（`crawl_status = failure`，无预览图），并自动附加人工标签 `intranet`（“重新生成 AI 标签”会保留）；AI 仍按标题打标签。“刷新网页预览”同时为此前保存的内网书签补加该标签。
+- 新建书签响应仍为 `crawlStatus = pending`（§9.1）；创建时同步抓取成功才写入 `bookmark_links.crawled_at`，enrichment job 完成时据此将 `crawl_status` 定为 `success` 或 `failure`，不再永久停留在 `pending`（客户端对 pending 书签会持续轮询）。
+
 ## 10. 元数据抓取规格
 
 ### 10.1 抓取顺序
@@ -480,12 +500,23 @@ Queue 的 Free 24 小时保留期不可配置。创建 Queue 时不得传 retent
 
 必须支持：
 
-- archived。
+- archived（省略时不过滤，同上游：归档与未归档都返回；移动端首页显式传 `false`，标签页在 `archiveDisplayBehaviour = "show"` 时省略）。
 - favourited。
 - tag ID。
 - URL、标题、简介和标签关键词。
 
-语义搜索、拼写纠错、同义词、Meilisearch 排名对等和复杂搜索表达式不在范围内。
+官方客户端的语义搜索、拼写纠错、同义词、Meilisearch 排名对等和复杂搜索表达式不在范围内。精简 Web UI 的可选语义搜索见 §12.4。
+
+### 12.4 面板语义搜索（规格 1.2 新增，可选）
+
+- 范围：仅精简 Web UI（面板）。官方客户端契约不变：`config.clientConfig` 的 `search.semanticSearchEnabled` 保持 `false`，`embeddingStatus` 保持 `null`，不修改任何客户端使用的 procedure。
+- 接口：KaraClone 专有 tRPC router `semanticSearch`（`status`、`query`），不属于 Karakeep 协议。
+- 模型：Workers AI `@cf/baai/bge-m3`（多语言，1024 维）。嵌入文本为标题、简介、摘要、备注、标签和 URL。
+- 存储：向量存于 Cloudflare Vectorize（cosine、1024 维，`userId` 元数据索引用于按用户过滤）。D1 仍为唯一真源：`bookmark_embeddings` 记录已嵌入的书签、模型和文本哈希，索引可随时由 D1 重建；搜索结果以 D1 为准，过滤已删除书签。
+- 查询：向量匹配需相似度 ≥ 0.40 且与最佳结果相差不超过 0.08（Vectorize 总是返回 topK，无阈值会列出全部书签）；同时合并 D1 关键词匹配（标题、URL、简介、备注、摘要、标签），排在向量结果之后，保证原词可搜到，且新书签在向量可查询前即可被找到。
+- 写入：书签 enrichment 完成后尽力嵌入，失败不影响保存、标签或 job 状态；维护任务 `embed`（构建搜索索引）按哈希只嵌入新增或变化的书签，每次队列调用最多 100 条并重新入队续跑。删除书签时同步删除向量。
+- 可选：未绑定 `VECTORIZE` 时功能自动关闭，其余行为不变；生产环境需先创建索引和元数据索引再添加绑定。
+- 免费层预算：Vectorize 免费层约 500 万存储维度（1024 维约 4,800 条书签）和每月 3,000 万查询维度；嵌入调用计入 Workers AI 每日 10,000 Neurons 免费额度（bge-m3 约 1,075 Neurons / 百万 token，单条书签约百 token）。超过约 4,800 条书签需付费计划或更小维度的模型。
 
 ## 13. Web UI 规格
 
@@ -632,6 +663,8 @@ Queue 的 Free 24 小时保留期不可配置。创建 Queue 时不得传 retent
 - `tagStyle = lowercase-spaces`
 - `curatedTagIds = null`
 - `inferredTagLang = zh-CN`
+
+实现：表 `user_settings(user_id, settings, updated_at)`，`settings` 为 JSON，只保存与默认值不同的字段；`users.settings` 将其合并到默认值上（逐字段校验，无效值回退默认）。`users.updateSettings` 接受上游 `zUpdateUserSettingsSchema`（全部可选；空输入为 `BAD_REQUEST` “No settings provided”）。`timezone` 必须是运行时可识别的 IANA 时区，否则 `BAD_REQUEST`；保存用户给出的名称（仅大小写按 ICU 规范化，不替换为旧别名）。面板在“账户 → 偏好设置”中可修改时区，书签日期按该时区显示。
 
 ### 14.8 `reading_progress`
 
@@ -948,8 +981,8 @@ Karakeep 上游采用 AGPL-3.0。KaraClone 若复制、修改或链接上游受�
 - 增加截图、Browser Run、OCR 或离线正文。
 - 增加多用户、注册、OAuth、邮件和协作。
 - 增加 REST v1 完整兼容。
-- 增加 RSS、Webhook、规则、导入或自动备份。
-- 增加语义搜索、Vectorize 或 Embedding。
+- 增加 RSS、Webhook、规则、自动备份，或 §9.6 之外的导入来源。
+- 将语义搜索、Vectorize 或 Embedding 扩展到官方客户端，或超出 §12.4 的范围。
 - 取消客户端版本锁定。
 - 要求原 Karakeep Web 应用原样运行。
 - 要求保证第三方抓取或 AI 永久免费。
@@ -973,7 +1006,7 @@ Karakeep 上游采用 AGPL-3.0。KaraClone 若复制、修改或链接上游受�
 ## 28. 已批准设计摘要
 
 - 要构建什么：一个部署在 Cloudflare 免费层、兼容锁定版本 Karakeep 移动端和浏览器扩展的单用户 URL 书签、AI 标签、基础搜索和精简 Web UI 服务。
-- 不构建什么：资产、离线正文、截图、Browser Run、PDF/OCR/视频、多用户、完整 REST、语义搜索及完整 Karakeep 服务端。
+- 不构建什么：资产、离线正文、截图、Browser Run、PDF/OCR/视频、多用户、完整 REST、官方客户端语义搜索及完整 Karakeep 服务端（面板可选语义搜索见 §12.4）。
 - 方案：Worker + Static Assets + D1 + Queue + Workers AI；直接 metadata 抓取优先，Jina 可选增强，所有外部处理失败都不影响 URL 保存。
 - 关键决策：锁定客户端版本；保持 tRPC/SuperJSON/Bearer wire contract；D1 为唯一真源；Web 只 fork UI；R2/KV/Browser Run 不进入第一版。
 - 已知开工闸门：Workers 单次 CPU、真实客户端 wire contract、默认模型 JSON Mode、Queue 重试/DLQ 和移动端非空详情必须先通过 Phase 0；10,000 条搜索性能必须在发布前实测。Phase 0 通过前，项目不得被标记为完全 Go。

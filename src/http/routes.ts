@@ -1,4 +1,6 @@
 import { renderReaderHtml } from "../bookmarks/reader-html.js";
+import { LOCALES } from "../i18n/index.js";
+import { pickLocale } from "../i18n/server.js";
 
 // RFC 7230 token 字符：tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." / "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
 const TCHAR = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -67,7 +69,15 @@ export function jsonNotFound(): Response {
   });
 }
 
-export async function previewResponse(db: D1Database, bookmarkId: string): Promise<Response> {
+// Preview pages open in a new tab, so the dashboard passes its language as ?lang=;
+// otherwise fall back to the browser's Accept-Language.
+export function previewLocale(req: Request): string {
+  const lang = new URL(req.url).searchParams.get("lang");
+  if (lang && Object.prototype.hasOwnProperty.call(LOCALES, lang)) return lang;
+  return pickLocale(req.headers.get("Accept-Language"));
+}
+
+export async function previewResponse(db: D1Database, bookmarkId: string, locale?: string): Promise<Response> {
   const row = await db
     .prepare("SELECT id, canonical_url, title, summary FROM bookmarks WHERE id = ?")
     .bind(bookmarkId)
@@ -82,6 +92,6 @@ export async function previewResponse(db: D1Database, bookmarkId: string): Promi
     title: row.title,
     url: row.canonical_url,
     summary: row.summary,
-  });
+  }, locale);
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
 }

@@ -5,6 +5,8 @@ declare global {
     ALLOWED_EXTENSION_ORIGIN: string;
     ASSETS: R2Bucket;
     LLM_CONFIG_KEY: string;
+    /** Optional Vectorize index for dashboard semantic search (src/search/semantic.ts); absent → feature off. */
+    VECTORIZE?: Vectorize;
   }
 }
 

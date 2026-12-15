@@ -15,7 +15,7 @@ export async function tagBookmark(env: Env, title: string, description: string):
     messages: [
       {
         role: "system",
-        content: "Return 1-8 concise Chinese bookmark tags and a description or null.",
+        content: "Return 1-8 concise English bookmark tags and a description or null. Write the tags in English even when the page is in another language.",
       },
       { role: "user", content: `${title}\n${description}` },
     ],

@@ -3,8 +3,13 @@
 // 自动重试：网络/源服务器错误按 attempts 延迟重试（30s/300s/1800s），
 // 重试耗尽后任务置 failed（断点保留，可手动重试续传）。
 import { decryptSecret } from "../auth/secret-box.js";
+import { storeMessage } from "../i18n/server.js";
 import { runImportJob } from "../trpc/routers/imports.js";
 import { runFixJob, runRetagJob, runTranslateJob } from "../trpc/routers/import-fix.js";
+import { runEmbedJob } from "../search/embed-job.js";
+import { runRegenerateTagsJob } from "./regenerate-tags-job.js";
+import { runBrowserImportJob } from "../import/browser-import-job.js";
+import { runRefreshPreviewsJob } from "./refresh-previews-job.js";
 
 const RETRY_DELAYS = [30, 300, 1800] as const;
 
@@ -13,7 +18,9 @@ export interface ImportQueueMessage {
   userId: string;
   sourceUrl: string;
   apiKeyEnc: string;
-  kind?: "import" | "fix" | "retag" | "translate";
+  kind?: "import" | "fix" | "retag" | "translate" | "embed" | "regenerate" | "browser" | "previews";
+  /** browser import: seconds of the last rate-limit pause */
+  backoff?: number;
 }
 
 export function parseImportQueueMessage(input: unknown): ImportQueueMessage {
@@ -59,6 +66,18 @@ export async function handleImportBatch(
       } else if (msg.kind === "retag") {
         // 维护任务：不依赖源实例，无需解密 api_key_enc
         await runRetagJob(db, msg.jobId, msg.userId);
+      } else if (msg.kind === "embed") {
+        // 维护任务：构建/刷新语义搜索索引；每次最多处理一批，剩余部分重新入队续跑
+        await runEmbedJob(env, db, { ...msg, kind: "embed" });
+      } else if (msg.kind === "browser") {
+        // 浏览器书签导入：每次处理几条，按节奏重新入队续跑；模型限流时暂停
+        await runBrowserImportJob(env, db, { ...msg, kind: "browser" }, opts);
+      } else if (msg.kind === "previews") {
+        // 维护任务：重新抓取网页预览图（缩略图）及缺失的简介/图标；每次最多处理一批，剩余部分重新入队续跑
+        await runRefreshPreviewsJob(env, db, { ...msg, kind: "previews" }, opts);
+      } else if (msg.kind === "regenerate") {
+        // 维护任务：用当前对话模型重新生成 AI 标签；每次最多处理一批，剩余部分重新入队续跑
+        await runRegenerateTagsJob(env, db, { ...msg, kind: "regenerate" }, opts);
       } else if (msg.kind === "translate") {
         // 维护任务：仅翻译标签，无需源 API key
         await runTranslateJob(db, msg.jobId, msg.userId, env, opts);
@@ -71,14 +90,14 @@ export async function handleImportBatch(
       // 自动重试：attempts 1-3 延迟重试；attempt 4 置 failed（断点保留）
       if (message.attempts <= 3) {
         const delaySeconds = RETRY_DELAYS[message.attempts - 1]!;
-        const msgText = err instanceof Error ? err.message : "导入失败";
+        const msgText = storeMessage(err, "server.import.failed");
         await db
           .prepare("UPDATE import_jobs SET error = ?, updated_at = ? WHERE id = ?")
           .bind(msgText, Date.now(), msg.jobId)
           .run();
         message.retry({ delaySeconds });
       } else {
-        const msgText = err instanceof Error ? err.message : "导入失败";
+        const msgText = storeMessage(err, "server.import.failed");
         await db
           .prepare("UPDATE import_jobs SET status = 'failed', error = ?, updated_at = ? WHERE id = ?")
           .bind(msgText, Date.now(), msg.jobId)

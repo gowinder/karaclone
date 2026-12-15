@@ -1,3 +1,6 @@
+import { DEFAULT_LOCALE } from "../i18n/index.js";
+import { translate } from "../i18n/server.js";
+
 export interface ReaderBookmark {
   title: string | null;
   url: string;
@@ -17,7 +20,7 @@ function escapeAttribute(value: string): string {
   return escapeHtml(value);
 }
 
-export function renderReaderHtml(bookmark: ReaderBookmark): string {
+export function renderReaderHtml(bookmark: ReaderBookmark, locale: string = DEFAULT_LOCALE): string {
   let protocol: string;
   try {
     protocol = new URL(bookmark.url).protocol;
@@ -28,5 +31,5 @@ export function renderReaderHtml(bookmark: ReaderBookmark): string {
   const title = escapeHtml(bookmark.title ?? bookmark.url);
   const href = escapeAttribute(bookmark.url);
   const summary = bookmark.summary ? `<p>${escapeHtml(bookmark.summary)}</p>` : "";
-  return `<article><h1>${title}</h1>${summary}<p><a href="${href}" rel="noreferrer">打开原链接</a></p></article>`;
+  return `<article><h1>${title}</h1>${summary}<p><a href="${href}" rel="noreferrer">${escapeHtml(translate(locale, "server.reader.openOriginal"))}</a></p></article>`;
 }

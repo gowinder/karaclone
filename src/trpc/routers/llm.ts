@@ -1,12 +1,29 @@
 import { z } from "zod";
 import { protectedProcedure, router } from "../base.js";
-import { encryptSecret, decryptSecret } from "../../auth/secret-box.js";
+import { encryptSecret } from "../../auth/secret-box.js";
 import { listProviderModels } from "../../ai/model-list.js";
 import { runOpenAiCompatible } from "../../ai/openai-compatible.js";
+import {
+  PROVIDER_IDS,
+  isProviderReady,
+  loadProviderConnection,
+  type ConnectionError,
+  type ProviderId,
+} from "../../ai/providers.js";
+import { LocalizedError, translate } from "../../i18n/server.js";
 
 const DEFAULT_MODEL = "@cf/meta/llama-3.1-8b-instruct-fast";
 
-const zProviderSchema = z.enum(["workers-ai", "openrouter", "ollama-cloud"]);
+const zProviderSchema = z.enum(PROVIDER_IDS);
+
+// Locale keys for why a provider can't be called (src/i18n/*.json, "server.llm.*").
+// NOT_CONFIGURED only happens for providers without a required key, i.e. a missing Base URL.
+const CONNECTION_ERROR_KEY: Record<ConnectionError, string> = {
+  NOT_CONFIGURED: "server.llm.noBaseUrl",
+  NO_API_KEY: "server.llm.noApiKey",
+  NO_BASE_URL: "server.llm.noBaseUrl",
+  NO_SECRET: "server.llm.noSecret",
+};
 
 const zProviderConfigSchema = z.object({
   provider: zProviderSchema,
@@ -38,6 +55,8 @@ export const llmRouter = router({
             provider: zProviderSchema,
             baseUrl: z.string().nullable(),
             apiKeyConfigured: z.boolean(),
+            /** Has what it needs to be called (key if required, Base URL). */
+            ready: z.boolean(),
           }),
         ),
         selection: z.object({
@@ -53,9 +72,10 @@ export const llmRouter = router({
         .bind(ctx.user.id)
         .all<{ provider: string; base_url: string | null; api_key_enc: string | null }>();
       const providers = (rows.results ?? []).map((r) => ({
-        provider: r.provider as "workers-ai" | "openrouter" | "ollama-cloud",
+        provider: r.provider as ProviderId,
         baseUrl: r.base_url,
         apiKeyConfigured: !!r.api_key_enc,
+        ready: isProviderReady(r.provider as ProviderId, r),
       }));
       const sel = await ctx.env.DB.prepare("SELECT chat_provider, chat_model, embedding_provider, embedding_model FROM user_llm_selection WHERE user_id = ?")
         .bind(ctx.user.id)
@@ -63,9 +83,9 @@ export const llmRouter = router({
       return {
         providers,
         selection: {
-          chatProvider: (sel?.chat_provider ?? "workers-ai") as "workers-ai" | "openrouter" | "ollama-cloud",
+          chatProvider: (sel?.chat_provider ?? "workers-ai") as ProviderId,
           chatModel: sel?.chat_model ?? DEFAULT_MODEL,
-          embeddingProvider: (sel?.embedding_provider ?? null) as "workers-ai" | "openrouter" | "ollama-cloud" | null,
+          embeddingProvider: (sel?.embedding_provider ?? null) as ProviderId | null,
           embeddingModel: sel?.embedding_model ?? null,
         },
       };
@@ -127,16 +147,9 @@ export const llmRouter = router({
           ],
         };
       }
-      const row = await ctx.env.DB.prepare("SELECT base_url, api_key_enc FROM user_llm_config WHERE user_id = ? AND provider = ?")
-        .bind(ctx.user.id, input.provider)
-        .first<{ base_url: string | null; api_key_enc: string | null }>();
-      if (!row?.api_key_enc) {
-        throw new Error("API key not configured for this provider");
-      }
-      const secret = ctx.env.LLM_CONFIG_KEY;
-      if (!secret) throw new Error("LLM_CONFIG_KEY not configured");
-      const apiKey = await decryptSecret(row.api_key_enc, secret);
-      const baseUrl = row.base_url ?? (input.provider === "openrouter" ? "https://openrouter.ai/api/v1" : "https://ollama.com");
+      const loaded = await loadProviderConnection(ctx.env.DB, ctx.user.id, input.provider, ctx.env.LLM_CONFIG_KEY);
+      if (!loaded.ok) throw new LocalizedError(CONNECTION_ERROR_KEY[loaded.error]);
+      const { baseUrl, apiKey } = loaded.conn;
       const models = await listProviderModels(input.provider, baseUrl, apiKey);
       return { models };
     }),
@@ -152,31 +165,29 @@ export const llmRouter = router({
     )
     .mutation(async ({ input, ctx }) => {
       if (input.provider === "workers-ai") {
-        return { ok: true, message: "Workers AI 为 Cloudflare 内置绑定，无需测试", latencyMs: null };
+        return { ok: true, message: translate(ctx.locale, "server.llm.workersAiNoTest"), latencyMs: null };
       }
-      const row = await ctx.env.DB.prepare("SELECT base_url, api_key_enc FROM user_llm_config WHERE user_id = ? AND provider = ?")
-        .bind(ctx.user.id, input.provider)
-        .first<{ base_url: string | null; api_key_enc: string | null }>();
-      if (!row?.api_key_enc) {
-        return { ok: false, message: "尚未配置 API Key", latencyMs: null };
+      const loaded = await loadProviderConnection(ctx.env.DB, ctx.user.id, input.provider, ctx.env.LLM_CONFIG_KEY);
+      if (!loaded.ok) {
+        return { ok: false, message: translate(ctx.locale, CONNECTION_ERROR_KEY[loaded.error]), latencyMs: null };
       }
-      const secret = ctx.env.LLM_CONFIG_KEY;
-      if (!secret) {
-        return { ok: false, message: "服务端 LLM_CONFIG_KEY 未配置", latencyMs: null };
-      }
-      const apiKey = await decryptSecret(row.api_key_enc, secret);
-      const baseUrl = row.base_url ?? (input.provider === "openrouter" ? "https://openrouter.ai/api/v1" : "https://ollama.com");
+      const { baseUrl, apiKey, spec } = loaded.conn;
       const started = Date.now();
       try {
+        if (spec.testVia === "models") {
+          // 拉模型列表即可验证 URL 可达 + key 有效，且不依赖任何特定模型存在
+          const models = await listProviderModels(input.provider, baseUrl, apiKey);
+          return { ok: true, message: translate(ctx.locale, "server.llm.testOkModels", { count: models.length }), latencyMs: Date.now() - started };
+        }
         // 最小调用：发一条 ping 消息，验证 URL 可达 + key 有效
         await runOpenAiCompatible({
           baseUrl,
           apiKey,
           model: "gpt-oss:120b",
           messages: [{ role: "user", content: "ping" }],
-          endpoint: input.provider === "ollama-cloud" ? "v1/chat/completions" : "chat/completions",
+          endpoint: spec.chatEndpoint,
         });
-        return { ok: true, message: "连接成功，API Key 有效", latencyMs: Date.now() - started };
+        return { ok: true, message: translate(ctx.locale, "server.llm.testOk"), latencyMs: Date.now() - started };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return { ok: false, message: msg.slice(0, 300), latencyMs: Date.now() - started };

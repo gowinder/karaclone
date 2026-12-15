@@ -42,3 +42,22 @@ export const zUserSettingsSchema = z.object({
 });
 export type UserSettings = z.infer<typeof zUserSettingsSchema>;
 export const userSettingsSchema = zUserSettingsSchema;
+
+/** Upstream zUpdateUserSettingsSchema: every user-editable setting, all optional. */
+export const zUpdateUserSettingsSchema = zUserSettingsSchema.partial().pick({
+  bookmarkClickAction: true,
+  archiveDisplayBehaviour: true,
+  timezone: true,
+  backupsEnabled: true,
+  backupsFrequency: true,
+  backupsRetentionDays: true,
+  readerFontSize: true,
+  readerLineHeight: true,
+  readerFontFamily: true,
+  autoTaggingEnabled: true,
+  autoSummarizationEnabled: true,
+  tagStyle: true,
+  curatedTagIds: true,
+  inferredTagLang: true,
+});
+export type UpdateUserSettings = z.infer<typeof zUpdateUserSettingsSchema>;

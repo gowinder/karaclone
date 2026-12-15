@@ -250,3 +250,43 @@ describe("getBookmarks 排序", () => {
     await env.DB.prepare("DELETE FROM bookmarks WHERE id IN (?, ?, ?)").bind(...ids).run();
   });
 });
+
+describe("getBookmarks 筛选（AT-302）", () => {
+  it("favourited and tagId filter the list, also across cursor pages", async () => {
+    await seed();
+    const c = await caller();
+    const ids: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const id = `bm_filter_${i}`;
+      await env.DB.prepare(
+        "INSERT INTO bookmarks (id, user_id, canonical_url, title, archived, favourited, source, created_at) VALUES (?, ?, ?, ?, 0, ?, 'web', ?)",
+      ).bind(id, USER_ID, `https://example.com/filter${i}`, `Filter ${i}`, i % 2, 5000 + i).run();
+      ids.push(id);
+    }
+    await env.DB.prepare("INSERT INTO tags (id, user_id, name, created_at) VALUES ('tag_filter', ?, 'filter-tag', 1)").bind(USER_ID).run();
+    for (const id of [ids[0], ids[1], ids[3]]) {
+      await env.DB.prepare("INSERT INTO bookmark_tags (bookmark_id, tag_id, attached_by, attached_at) VALUES (?, 'tag_filter', 'ai', 1)").bind(id).run();
+    }
+    const mine = (r: { bookmarks: { id: string }[] }) => r.bookmarks.map((b) => b.id).filter((id) => ids.includes(id));
+    try {
+      // archived omitted → archived bookmarks included (upstream); false/true filter
+      await env.DB.prepare("UPDATE bookmarks SET archived = 1 WHERE id = 'bm_filter_0'").run();
+      expect(mine(await c.bookmarks.getBookmarks({ tagId: "tag_filter", limit: 50 }))).toEqual(["bm_filter_3", "bm_filter_1", "bm_filter_0"]);
+      expect(mine(await c.bookmarks.getBookmarks({ tagId: "tag_filter", archived: false, limit: 50 }))).toEqual(["bm_filter_3", "bm_filter_1"]);
+      expect(mine(await c.bookmarks.getBookmarks({ tagId: "tag_filter", archived: true, limit: 50 }))).toEqual(["bm_filter_0"]);
+      await env.DB.prepare("UPDATE bookmarks SET archived = 0 WHERE id = 'bm_filter_0'").run();
+      expect(mine(await c.bookmarks.getBookmarks({ favourited: true, limit: 50 }))).toEqual(["bm_filter_3", "bm_filter_1"]);
+      expect(mine(await c.bookmarks.getBookmarks({ favourited: false, limit: 50 }))).toEqual(["bm_filter_2", "bm_filter_0"]);
+      expect(mine(await c.bookmarks.getBookmarks({ tagId: "tag_filter", limit: 50 }))).toEqual(["bm_filter_3", "bm_filter_1", "bm_filter_0"]);
+      expect(mine(await c.bookmarks.getBookmarks({ tagId: "tag_filter", favourited: true, limit: 50 }))).toEqual(["bm_filter_3", "bm_filter_1"]);
+      // paging through a tag keeps the filter
+      const p1 = await c.bookmarks.getBookmarks({ tagId: "tag_filter", limit: 2 });
+      const p2 = await c.bookmarks.getBookmarks({ tagId: "tag_filter", limit: 2, cursor: p1.nextCursor });
+      expect([...p1.bookmarks, ...p2.bookmarks].map((b) => b.id)).toEqual(["bm_filter_3", "bm_filter_1", "bm_filter_0"]);
+      expect(p2.nextCursor).toBeNull();
+    } finally {
+      await env.DB.prepare("DELETE FROM tags WHERE id = 'tag_filter'").run();
+      await env.DB.prepare(`DELETE FROM bookmarks WHERE id IN (${ids.map(() => "?").join(",")})`).bind(...ids).run();
+    }
+  });
+});

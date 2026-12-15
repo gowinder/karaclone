@@ -10,6 +10,7 @@ import { tagsRouter } from "./routers/tags.js";
 import { llmRouter } from "./routers/llm.js";
 import { usersRouter } from "./routers/users.js";
 import { importsRouter } from "./routers/imports.js";
+import { semanticSearchRouter } from "./routers/semantic-search.js";
 
 export const appRouter = router({
   config: configRouter,
@@ -23,6 +24,8 @@ export const appRouter = router({
   llm: llmRouter,
   assets: assetsRouter,
   imports: importsRouter,
+  // KaraClone-only (dashboard); not part of the Karakeep client protocol.
+  semanticSearch: semanticSearchRouter,
 });
 
 export type AppRouter = typeof appRouter;

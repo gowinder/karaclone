@@ -37,6 +37,22 @@ describe("fetchPageMeta 网页简介抓取", () => {
     });
   });
 
+  it("preview image: og:image made absolute (against the final URL), else twitter:image; non-web ignored", async () => {
+    const page = (head: string) => async () => {
+      const res = new Response(`<html><head>${head}</head></html>`, { status: 200, headers: { "Content-Type": "text/html" } });
+      Object.defineProperty(res, "url", { value: "https://www.example.com/after/redirect" });
+      return res;
+    };
+    const og = await fetchPageMeta("https://example.com/a", {
+      fetchImpl: page(`<meta name="twitter:image" content="https://cdn.example.com/tw.png"><meta property="og:image" content="/img/og.png">`),
+    });
+    expect(og.image).toBe("https://www.example.com/img/og.png");
+    const tw = await fetchPageMeta("https://example.com/b", { fetchImpl: page(`<meta name="twitter:image" content="https://cdn.example.com/tw.png">`) });
+    expect(tw.image).toBe("https://cdn.example.com/tw.png");
+    const bad = await fetchPageMeta("https://example.com/c", { fetchImpl: page(`<meta property="og:image" content="data:image/png;base64,AAAA">`) });
+    expect(bad.image).toBeNull();
+  });
+
   it("无 meta 时返回 null 字段", async () => {
     const meta = await fetchPageMeta("https://example.com/bare", {
       fetchImpl: async () => new Response("<html><body>no head</body></html>", { status: 200 }),

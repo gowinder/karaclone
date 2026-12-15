@@ -1,8 +1,10 @@
 // 修复导入数据：补标题（源 content.title + fetchPageMeta 兜底）+ 标签翻译中文。
 // 由 queue consumer 调用；进度写入 import_jobs（kind='fix'）。
 import { z } from "zod";
+import { isIntranetUrl } from "../../url/intranet.js";
 import { canonicalizeUrl } from "../../url/canonicalize.js";
-import { decryptSecret } from "../../auth/secret-box.js";
+import { isRemoteProvider, loadProviderConnection } from "../../ai/providers.js";
+import { LocalizedError, storeMessage } from "../../i18n/server.js";
 import { runOpenAiCompatible } from "../../ai/openai-compatible.js";
 import { fetchPageMeta } from "../../bookmarks/page-meta.js";
 import { fetchAllBookmarks } from "./imports.js";
@@ -35,10 +37,6 @@ async function translateTagBatch(
     .bind(userId)
     .first<{ chat_provider: string; chat_model: string }>();
   if (!sel?.chat_model) return null;
-  const cfg = await db
-    .prepare("SELECT base_url, api_key_enc FROM user_llm_config WHERE user_id = ? AND provider = ?")
-    .bind(userId, sel.chat_provider)
-    .first<{ base_url: string | null; api_key_enc: string | null }>();
 
   const systemPrompt =
     'You are a translator. Translate each English tag into concise Chinese (2-6 characters preferred). ' +
@@ -74,11 +72,10 @@ async function translateTagBatch(
       },
     });
   } else {
-    if (!cfg?.api_key_enc || !env.LLM_CONFIG_KEY) return null;
-    const apiKey = await decryptSecret(cfg.api_key_enc, env.LLM_CONFIG_KEY);
-    const baseUrl =
-      cfg.base_url ?? (sel.chat_provider === "openrouter" ? "https://openrouter.ai/api/v1" : "https://ollama.com");
-    const endpoint = sel.chat_provider === "ollama-cloud" ? "v1/chat/completions" : "chat/completions";
+    if (!isRemoteProvider(sel.chat_provider)) return null;
+    const loaded = await loadProviderConnection(db, userId, sel.chat_provider, env.LLM_CONFIG_KEY);
+    if (!loaded.ok) return null;
+    const { baseUrl, apiKey, spec } = loaded.conn;
     raw = await runOpenAiCompatible({
       baseUrl,
       apiKey,
@@ -87,15 +84,15 @@ async function translateTagBatch(
         { role: "system", content: systemPrompt },
         { role: "user", content: JSON.stringify(batch) },
       ],
-      endpoint,
+      endpoint: spec.chatEndpoint,
       fetchImpl,
-      // 单批 120s 超时：ollama-cloud 慢响应时快速失败，由调用方跳过该批继续
-      timeoutMs: 120000,
+      // 单批至少 120s：慢响应时快速失败，由调用方跳过该批继续；自托管 Ollama 用其更长的 spec 超时
+      timeoutMs: Math.max(120000, spec.timeoutMs),
     });
   }
 
   const parsed = zTagTranslationSchema.safeParse(typeof raw === "string" ? JSON.parse(raw) : raw);
-  if (!parsed.success) throw new Error("标签翻译结果解析失败");
+  if (!parsed.success) throw new LocalizedError("server.fix.translateParseFailed");
   const map = new Map<string, string>();
   for (const t of parsed.data.tags) {
     const zh = t.zh.trim();
@@ -132,10 +129,10 @@ async function translateAllTags(
     } catch (err) {
       // 单批 LLM 失败（超时/限流）：跳过该批，不中断整个任务；记录原因便于诊断
       failed++;
-      const reason = err instanceof Error ? err.message : "LLM 请求失败";
+      const reason = storeMessage(err, "server.llm.requestFailed", 200);
       await db
         .prepare("UPDATE import_jobs SET error = ?, updated_at = ? WHERE id = ?")
-        .bind(reason.slice(0, 200), Date.now(), jobId)
+        .bind(reason, Date.now(), jobId)
         .run();
       continue;
     }
@@ -212,7 +209,7 @@ export async function runFixJob(
     const results = await Promise.allSettled(
       batch.map(async (row) => {
         let title = sourceTitles.get(row.canonical_url) ?? null;
-        if (!title) {
+        if (!title && !isIntranetUrl(row.canonical_url)) {
           const meta = await fetchPageMeta(row.canonical_url, { fetchImpl });
           title = meta.title?.trim() || null;
         }

@@ -5,7 +5,13 @@ export interface PageMeta {
   title: string | null;
   description: string | null;
   favicon: string | null;
+  /** Preview image (og:image / twitter:image), absolute http(s) URL. */
+  image: string | null;
 }
+
+const NO_META: PageMeta = { title: null, description: null, favicon: null, image: null };
+const IMAGE_META = ["og:image:secure_url", "og:image", "og:image:url", "twitter:image", "twitter:image:src"];
+const MAX_IMAGE_URL = 2048;
 
 const MAX_HTML_BYTES = 512 * 1024; // 512 KiB
 
@@ -48,15 +54,16 @@ export async function fetchPageMeta(
       redirect: "follow",
       signal: AbortSignal.timeout(5000),
     });
-    if (!res.ok) return { title: null, description: null, favicon: null };
+    if (!res.ok) return { ...NO_META };
     const contentType = res.headers.get("content-type") ?? "";
-    if (!contentType.includes("text/html")) return { title: null, description: null, favicon: null };
+    if (!contentType.includes("text/html")) return { ...NO_META };
     const buf = await res.arrayBuffer();
     const text = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(buf.slice(0, MAX_HTML_BYTES));
 
     let title: string | null = null;
     let description: string | null = null;
     let favicon: string | null = null;
+    const images: Record<string, string> = {};
 
     const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(text);
     if (titleMatch) title = decodeEntities(titleMatch[1]!);
@@ -70,6 +77,10 @@ export async function fetchPageMeta(
       if (!content) continue;
       if (!description && (name === "description" || name === "og:description")) {
         description = content.slice(0, 300);
+      }
+      if (IMAGE_META.includes(name) && !images[name]) {
+        const abs = absoluteUrl(res.url || url, content);
+        if (abs && /^https?:\/\//i.test(abs) && abs.length <= MAX_IMAGE_URL) images[name] = abs;
       }
     }
 
@@ -88,8 +99,9 @@ export async function fetchPageMeta(
       }
     }
 
-    return { title, description, favicon };
+    const image = IMAGE_META.map((k) => images[k]).find((v) => !!v) ?? null;
+    return { title, description, favicon, image };
   } catch {
-    return { title: null, description: null, favicon: null };
+    return { ...NO_META };
   }
 }

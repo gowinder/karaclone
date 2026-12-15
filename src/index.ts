@@ -6,6 +6,7 @@ import {
   corsPreflight,
   healthResponse,
   jsonNotFound,
+  previewLocale,
   previewResponse,
   versionResponse,
 } from "./http/routes.js";
@@ -22,6 +23,7 @@ import { handleAssetUpload, handleAssetGet } from "./http/assets.js";
 import { handleDashboard } from "./http/dashboard.js";
 import { handleDlqBatch } from "./queue/dlq.js";
 import { runCronInvocation } from "./queue/cron.js";
+import { redriveStalledImportJobs } from "./queue/import-watchdog.js";
 
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -92,7 +94,7 @@ export default {
     // 5. 预览页
     const previewMatch = url.pathname.match(/^\/dashboard\/preview\/([^/]+)$/);
     if (previewMatch) {
-      const res = previewResponse(env.DB, decodeURIComponent(previewMatch[1]!));
+      const res = previewResponse(env.DB, decodeURIComponent(previewMatch[1]!), previewLocale(req));
       return res.then((r) => {
         void captureRouteEvent(req, r, env, ctx);
         return r;
@@ -129,11 +131,13 @@ export default {
   },
 
   async queue(batch: MessageBatch<unknown>, env: Env): Promise<void> {
-    if (batch.queue === "karaclone-phase0-enrichment-dlq") {
+    // Match on suffix so each wrangler env can use its own queue-name prefix
+    // (karaclone-phase0-*, karaclone-test-*, ...).
+    if (batch.queue.endsWith("-enrichment-dlq")) {
       await handleDlqBatch(env.DB, batch);
       return;
     }
-    if (batch.queue === "karaclone-phase0-import") {
+    if (batch.queue.endsWith("-import")) {
       await handleImportBatch(env.DB, batch, env);
       return;
     }
@@ -141,6 +145,11 @@ export default {
   },
 
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
-    await runCronInvocation(env.DB, env.ENRICHMENT_QUEUE, env.PHASE0_CAPTURE === "true");
+    try {
+      await runCronInvocation(env.DB, env.ENRICHMENT_QUEUE, env.PHASE0_CAPTURE === "true");
+    } finally {
+      // Independent of the enrichment re-drive: a failure there must not leave imports stalled.
+      await redriveStalledImportJobs(env.DB, env.IMPORT_QUEUE);
+    }
   },
 } satisfies ExportedHandler<Env>;

@@ -14,6 +14,8 @@ const nodeTests = [
   "test/decision.test.ts",
   "test/replay-final-store.test.ts",
   "test/extension-store-content-binding.test.ts",
+  "test/netscape-parser.test.ts",
+  "test/zip-reader.test.ts",
 ];
 
 export default defineConfig({
@@ -34,6 +36,8 @@ export default defineConfig({
             miniflare: {
               bindings: {
                 TEST_MIGRATIONS: await readD1Migrations(path.join(import.meta.dirname, "migrations")),
+                // Test-only secret for encrypting provider keys (llm-config tests); never used remotely.
+                LLM_CONFIG_KEY: "test-key",
               },
             },
           })),

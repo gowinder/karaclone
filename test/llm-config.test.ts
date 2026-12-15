@@ -136,7 +136,7 @@ describe("llm.getConfigs / setProviderConfig / setSelection", () => {
     const c = await caller(key);
     const r = await c.llm.testProvider({ provider: "openrouter" });
     expect(r.ok).toBe(false);
-    expect(r.message).toContain("尚未配置");
+    expect(r.message).toBe("API key not configured for this provider");
   });
 
   it("testProvider openrouter 成功 → ok:true", async () => {
@@ -255,5 +255,130 @@ describe("openai-compatible 调用", () => {
     expect(captured?.url).toBe("https://example.com/v1/chat/completions");
     expect(captured?.headers.get("Authorization")).toBe("Bearer sk-test-123");
     expect(captured?.body).toMatchObject({ model: "model-x", messages: [{ role: "user", content: "hi" }] });
+  });
+});
+
+describe("groq 与自托管 ollama provider", () => {
+  async function withFetch<T>(
+    impl: (url: string, init?: RequestInit) => Response | Promise<Response>,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => impl(String(url), init));
+    try {
+      return await fn();
+    } finally {
+      vi.stubGlobal("fetch", originalFetch);
+    }
+  }
+
+  it("getConfigs.ready：groq 有 key 即可（默认地址），ollama 有 URL 无 key 也可", async () => {
+    const key = await signupAndKey("llm-ready@test.com");
+    const c = await caller(key);
+    await c.llm.setProviderConfig({ provider: "groq", apiKey: "gsk_ready" });
+    await c.llm.setProviderConfig({ provider: "ollama", baseUrl: "https://ollama.example.com" });
+    const cfg = await c.llm.getConfigs();
+    const byId = Object.fromEntries(cfg.providers.map((p) => [p.provider, p]));
+    expect(byId.groq).toMatchObject({ baseUrl: null, apiKeyConfigured: true, ready: true });
+    expect(byId.ollama).toMatchObject({ baseUrl: "https://ollama.example.com", apiKeyConfigured: false, ready: true });
+  });
+
+  it("listModels groq：默认地址 /models + Bearer，过滤语音/安全分类模型，读取 context_window", async () => {
+    const key = await signupAndKey("llm-groq-list@test.com");
+    const c = await caller(key);
+    await c.llm.setProviderConfig({ provider: "groq", apiKey: "gsk_list" });
+    const { models } = await withFetch(
+      (url, init) => {
+        expect(url).toBe("https://api.groq.com/openai/v1/models");
+        expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer gsk_list");
+        return Response.json({
+          object: "list",
+          data: [
+            { id: "llama-3.1-8b-instant", object: "model", owned_by: "Meta", context_window: 131072 },
+            { id: "whisper-large-v3", object: "model", owned_by: "OpenAI", context_window: 448 },
+            { id: "playai-tts", object: "model", owned_by: "PlayAI", context_window: 8192 },
+            { id: "meta-llama/llama-prompt-guard-2-86m", object: "model", owned_by: "Meta", context_window: 512 },
+          ],
+        });
+      },
+      () => c.llm.listModels({ provider: "groq" }),
+    );
+    expect(models).toEqual([
+      { id: "llama-3.1-8b-instant", name: "llama-3.1-8b-instant", kind: "chat", contextLength: 131072, pricing: null },
+    ]);
+  });
+
+  it("listModels ollama 无 key：/api/tags 且不带 Authorization", async () => {
+    const key = await signupAndKey("llm-ollama-list@test.com");
+    const c = await caller(key);
+    await c.llm.setProviderConfig({ provider: "ollama", baseUrl: "https://ollama.example.com/" });
+    const { models } = await withFetch(
+      (url, init) => {
+        expect(url).toBe("https://ollama.example.com/api/tags");
+        expect(new Headers(init?.headers).has("Authorization")).toBe(false);
+        return Response.json({ models: [{ name: "llama3.2:3b" }, { name: "nomic-embed-text:latest" }] });
+      },
+      () => c.llm.listModels({ provider: "ollama" }),
+    );
+    expect(models.map((m) => [m.id, m.kind])).toEqual([
+      ["llama3.2:3b", "chat"],
+      ["nomic-embed-text:latest", "embedding"],
+    ]);
+  });
+
+  it("ollama 有 key 时作为 Bearer 发送（令牌校验代理）", async () => {
+    const key = await signupAndKey("llm-ollama-key@test.com");
+    const c = await caller(key);
+    await c.llm.setProviderConfig({ provider: "ollama", baseUrl: "https://ollama.example.com", apiKey: "proxy-token" });
+    await withFetch(
+      (_url, init) => {
+        expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer proxy-token");
+        return Response.json({ models: [] });
+      },
+      () => c.llm.listModels({ provider: "ollama" }),
+    );
+  });
+
+  it("ollama 未配置 Base URL：listModels 抛错，testProvider ok:false", async () => {
+    const key = await signupAndKey("llm-ollama-nourl@test.com");
+    const c = await caller(key);
+    await expect(c.llm.listModels({ provider: "ollama" })).rejects.toThrow("not configured");
+    const r = await c.llm.testProvider({ provider: "ollama" });
+    expect(r).toMatchObject({ ok: false, message: "Base URL not configured for this provider" });
+  });
+
+  it("testProvider groq 通过拉模型列表验证（不依赖特定模型）", async () => {
+    const key = await signupAndKey("llm-groq-test@test.com");
+    const c = await caller(key);
+    await c.llm.setProviderConfig({ provider: "groq", apiKey: "gsk_t" });
+    const r = await withFetch(
+      (url) => {
+        expect(url).toBe("https://api.groq.com/openai/v1/models");
+        return Response.json({ data: [{ id: "llama-3.1-8b-instant" }, { id: "qwen/qwen3-32b" }] });
+      },
+      () => c.llm.testProvider({ provider: "groq" }),
+    );
+    expect(r.ok).toBe(true);
+    expect(r.message).toContain("2");
+  });
+
+  it("testProvider groq key 无效 → ok:false + 401", async () => {
+    const key = await signupAndKey("llm-groq-401@test.com");
+    const c = await caller(key);
+    await c.llm.setProviderConfig({ provider: "groq", apiKey: "gsk_bad" });
+    const r = await withFetch(
+      () => new Response("Invalid API Key", { status: 401 }),
+      () => c.llm.testProvider({ provider: "groq" }),
+    );
+    expect(r.ok).toBe(false);
+    expect(r.message).toContain("401");
+  });
+
+  it("未知 provider 被拒绝", async () => {
+    const key = await signupAndKey("llm-bad-provider@test.com");
+    const c = await caller(key);
+    await expect(
+      c.llm.setProviderConfig({ provider: "not-a-provider" as "groq", apiKey: "x" }),
+    ).rejects.toThrow();
   });
 });

@@ -59,5 +59,70 @@
         "max_retries": 3
       }
     ]
+  },
+  // Isolated test instance: `npx wrangler deploy --env test`. Bindings and vars are
+  // not inherited by wrangler envs, so everything is repeated with karaclone-test-* resources.
+  "env": {
+    "test": {
+      "name": "karaclone-test",
+      "ai": { "binding": "AI" },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "karaclone-test",
+          "database_id": "f557456f-1674-4f49-849a-3fa944bc093b"
+        }
+      ],
+      "r2_buckets": [
+        {
+          "binding": "ASSETS",
+          "bucket_name": "karaclone-test-assets"
+        }
+      ],
+      // Semantic search index (dashboard only). 1024 dims / cosine for @cf/baai/bge-m3,
+      // with a metadata index on userId. Optional: omit the binding to turn the feature off.
+      "vectorize": [
+        {
+          "binding": "VECTORIZE",
+          "index_name": "karaclone-test-bookmarks"
+        }
+      ],
+      "vars": {
+        "SERVER_VERSION": "0.1.0",
+        "AI_MODEL": "@cf/meta/llama-3.1-8b-instruct-fast",
+        "PHASE0_CAPTURE": "true",
+        "ALLOWED_EXTENSION_ORIGIN": "chrome-extension://kgcjekpmcjjogibpjebkhaanilehneje,chrome-extension://jbckmcljhgldkmfcpfafnfopikipadhc"
+      },
+      "triggers": {
+        "crons": ["0 * * * *"]
+      },
+      "queues": {
+        "producers": [
+          { "binding": "ENRICHMENT_QUEUE", "queue": "karaclone-test-enrichment" },
+          { "binding": "IMPORT_QUEUE", "queue": "karaclone-test-import" }
+        ],
+        "consumers": [
+          {
+            "queue": "karaclone-test-enrichment",
+            "max_batch_size": 1,
+            "max_batch_timeout": 1,
+            "max_retries": 3,
+            "dead_letter_queue": "karaclone-test-enrichment-dlq"
+          },
+          {
+            "queue": "karaclone-test-enrichment-dlq",
+            "max_batch_size": 1,
+            "max_batch_timeout": 1,
+            "max_retries": 0
+          },
+          {
+            "queue": "karaclone-test-import",
+            "max_batch_size": 1,
+            "max_batch_timeout": 1,
+            "max_retries": 3
+          }
+        ]
+      }
+    }
   }
 }

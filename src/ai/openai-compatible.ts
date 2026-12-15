@@ -1,10 +1,11 @@
-// OpenAI 兼容 chat completions 调用（OpenRouter / Ollama Cloud 统一抽象）。
+// OpenAI 兼容 chat completions 调用（OpenRouter / Ollama Cloud / Groq / 自托管 Ollama 统一抽象）。
 // 两者都是 POST {baseUrl}/{endpoint} + Bearer key + {model, messages}。
 // OpenRouter 端点是 /chat/completions；Ollama Cloud 是 /v1/chat/completions。
 
 export type OpenAiCompatibleRequest = {
   baseUrl: string;
-  apiKey: string;
+  /** Sent as a Bearer token; null/empty → no Authorization header (self-hosted Ollama). */
+  apiKey: string | null;
   model: string;
   messages: { role: "system" | "user" | "assistant"; content: string }[];
   /** 相对端点，默认 chat/completions；Ollama Cloud 传 v1/chat/completions */
@@ -22,7 +23,7 @@ export async function runOpenAiCompatible(req: OpenAiCompatibleRequest): Promise
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${req.apiKey}`,
+      ...(req.apiKey ? { Authorization: `Bearer ${req.apiKey}` } : {}),
     },
     body: JSON.stringify({
       model: req.model,

@@ -193,6 +193,18 @@ export const zGetBookmarksRequestSchema = z.object({
   useCursorV2: z.boolean().optional(),
 });
 
+// bookmarks.searchBookmarks (upstream zSearchBookmarksRequestSchema)
+export const zSearchBookmarksCursor = z.discriminatedUnion("ver", [z.object({ ver: z.literal(1), offset: z.number() })]);
+export const zBookmarkSearchMode = z.enum(["fts", "semantic", "hybrid"]);
+export const zSearchBookmarksRequestSchema = z.object({
+  text: z.string(),
+  limit: z.number().int().min(1).max(MAX_NUM_BOOKMARKS_PER_PAGE).optional(),
+  cursor: zSearchBookmarksCursor.nullish(),
+  sortOrder: z.enum(["asc", "desc", "relevance"]).optional().default("relevance"),
+  searchMode: zBookmarkSearchMode.optional().default("fts"),
+  includeContent: z.boolean().optional().default(false),
+});
+
 export const zGetBookmarksResponseSchema = z.object({
   bookmarks: z.array(zBookmarkSchema),
   nextCursor: zCursorV2.nullable(),

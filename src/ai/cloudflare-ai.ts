@@ -31,6 +31,15 @@ export async function runLockedTextModel(
   }
   const binding = ai as AiBinding;
   const raw = await binding.run(LOCKED_MODEL, input);
+  return unwrapWorkersAiText(raw);
+}
+
+/**
+ * Extract the model's answer from a Workers AI text-model result: `response` when
+ * present, else the OpenAI-style `choices[0].message.content`. Any other value is
+ * returned unchanged.
+ */
+export function unwrapWorkersAiText(raw: unknown): unknown {
   // 显式 unknown 双重转换：先到 unknown，再按最小结构读取。
   // Workers AI 文本模型返回 { response: string }，JSON Mode 下 response 是 JSON 文本。
   const asUnknown: unknown = raw;

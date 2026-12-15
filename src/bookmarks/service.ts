@@ -1,6 +1,7 @@
 import { canonicalizeUrl } from "../url/canonicalize.js";
 import { parseQueueMessage } from "../queue/contracts.js";
-import { fetchPageMeta } from "./page-meta.js";
+import { fetchPageMeta, type PageMeta } from "./page-meta.js";
+import { intranetTagStatements, isIntranetUrl } from "../url/intranet.js";
 
 export interface CreateBookmarkInput {
   userId: string;
@@ -19,6 +20,7 @@ export interface ServiceBookmark {
   summary: string | null;
   description: string | null;
   favicon: string | null;
+  imageUrl: string | null;
   archived: boolean;
   favourited: boolean;
   source: "api" | "web" | "cli" | "mobile" | "extension" | "singlefile" | "rss" | "import" | null;
@@ -42,7 +44,12 @@ export interface Cursor {
 export interface ListOptions {
   limit: number;
   cursor: Cursor | null;
-  archived: boolean;
+  /** true/false filters; undefined → both (upstream: no archived filter) */
+  archived?: boolean;
+  /** true/false filters; undefined → both */
+  favourited?: boolean;
+  /** Only bookmarks carrying this tag (any attachment type). */
+  tagId?: string;
   sortOrder: "asc" | "desc";
 }
 
@@ -65,8 +72,9 @@ interface BookmarkDbRow {
   tagging_status: string | null;
   created_at: number;
   modified_at: number | null;
-  description: string | null;
-  favicon: string | null;
+  description?: string | null;
+  favicon?: string | null;
+  image_url?: string | null;
 }
 
 function mapRow(row: BookmarkDbRow): ServiceBookmark {
@@ -87,6 +95,7 @@ function mapRow(row: BookmarkDbRow): ServiceBookmark {
     modifiedAt: row.modified_at === null ? null : new Date(row.modified_at),
     description: row.description ?? null,
     favicon: row.favicon ?? null,
+    imageUrl: row.image_url ?? null,
   };
 }
 
@@ -97,7 +106,7 @@ export async function createBookmark(
 ): Promise<CreateBookmarkResult> {
   const canonical = canonicalizeUrl(input.url);
   const existing = await db
-    .prepare("SELECT * FROM bookmarks WHERE user_id = ? AND canonical_url = ?")
+    .prepare("SELECT b.*, l.description, l.favicon, l.image_url FROM bookmarks b LEFT JOIN bookmark_links l ON l.id = b.id WHERE b.user_id = ? AND b.canonical_url = ?")
     .bind(input.userId, canonical)
     .first<BookmarkDbRow>();
   if (existing) {
@@ -110,9 +119,15 @@ export async function createBookmark(
   const title = input.title ?? null;
   const source = input.source ?? null;
 
-  // 抓取网页简介（失败不阻塞创建）
-  const meta = await fetchPageMeta(canonical, { fetchImpl: input.fetchImpl });
+  // 抓取网页简介（失败不阻塞创建）。内网链接 Worker 无法访问：不抓取，打 "intranet" 标签。
+  const intranet = isIntranetUrl(canonical);
+  const meta: PageMeta = intranet
+    ? { title: null, description: null, favicon: null, image: null }
+    : await fetchPageMeta(canonical, { fetchImpl: input.fetchImpl });
   const metaTitle = title ?? meta.title;
+  // The response keeps crawlStatus "pending" (spec §9.1 locked response); the enrichment job
+  // settles it from crawled_at, which is only set when the page could be read.
+  const crawledAt = meta.title || meta.description || meta.favicon || meta.image ? now : null;
 
   await db.batch([
     db
@@ -121,13 +136,14 @@ export async function createBookmark(
       )
       .bind(id, input.userId, canonical, metaTitle, source, now, now),
     db
-      .prepare("INSERT INTO bookmark_links (id, url, title, description, favicon, crawled_at) VALUES (?, ?, ?, ?, ?, ?)")
-      .bind(id, canonical, metaTitle, meta.description, meta.favicon, now),
+      .prepare("INSERT INTO bookmark_links (id, url, title, description, favicon, image_url, crawled_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .bind(id, canonical, metaTitle, meta.description, meta.favicon, meta.image, crawledAt),
     db
       .prepare(
         "INSERT INTO enrichment_jobs (id, bookmark_id, user_id, url_snapshot, status, attempt, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)",
       )
       .bind(jobId, id, input.userId, canonical, now, now),
+    ...(intranet ? intranetTagStatements(db, input.userId, id, now) : []),
   ]);
 
   const payload = parseQueueMessage({
@@ -143,7 +159,7 @@ export async function createBookmark(
     console.error(JSON.stringify({ event: "queue_send_failed", bookmarkId: id, jobId, error: String(err) }));
   }
 
-  const row = await db.prepare("SELECT * FROM bookmarks WHERE id = ?").bind(id).first<BookmarkDbRow>();
+  const row = await db.prepare("SELECT b.*, l.description, l.favicon, l.image_url FROM bookmarks b LEFT JOIN bookmark_links l ON l.id = b.id WHERE b.id = ?").bind(id).first<BookmarkDbRow>();
   if (!row) throw new Error("BOOKMARK_INSERT_FAILED");
   return { bookmark: mapRow(row), created: true };
 }
@@ -154,58 +170,43 @@ export async function getBookmarks(
   opts: ListOptions,
 ): Promise<ListResult> {
   const { limit, cursor, archived, sortOrder } = opts;
-  const archivedInt = archived ? 1 : 0;
   const asc = sortOrder === "asc";
   const cmp = asc ? ">" : "<";
   const order = asc ? "ASC" : "DESC";
 
-  const select = `SELECT b.*, l.description, l.favicon
+  const select = `SELECT b.*, l.description, l.favicon, l.image_url
     FROM bookmarks b LEFT JOIN bookmark_links l ON l.id = b.id`;
-  let rows: BookmarkDbRow[];
+  const where = ["b.user_id = ?"];
+  const params: unknown[] = [userId];
+  if (archived !== undefined) {
+    where.push("b.archived = ?");
+    params.push(archived ? 1 : 0);
+  }
+  if (opts.favourited !== undefined) {
+    where.push("b.favourited = ?");
+    params.push(opts.favourited ? 1 : 0);
+  }
+  if (opts.tagId) {
+    where.push("EXISTS (SELECT 1 FROM bookmark_tags bt WHERE bt.bookmark_id = b.id AND bt.tag_id = ?)");
+    params.push(opts.tagId);
+  }
   if (cursor) {
     const cursorMs = cursor.createdAt.getTime();
-    rows = await db
-      .prepare(
-        `${select} WHERE b.user_id = ? AND b.archived = ? AND ((b.created_at ${cmp} ?) OR (b.created_at = ? AND b.id ${cmp} ?)) ORDER BY b.created_at ${order}, b.id ${order} LIMIT ?`,
-      )
-      .bind(userId, archivedInt, cursorMs, cursorMs, cursor.id, limit + 1)
-      .all<BookmarkDbRow>()
-      .then((r) => (r.results ?? []) as BookmarkDbRow[]);
-  } else {
-    rows = await db
-      .prepare(`${select} WHERE b.user_id = ? AND b.archived = ? ORDER BY b.created_at ${order}, b.id ${order} LIMIT ?`)
-      .bind(userId, archivedInt, limit + 1)
-      .all<BookmarkDbRow>()
-      .then((r) => (r.results ?? []) as BookmarkDbRow[]);
+    where.push(`((b.created_at ${cmp} ?) OR (b.created_at = ? AND b.id ${cmp} ?))`);
+    params.push(cursorMs, cursorMs, cursor.id);
   }
+  const rows = await db
+    .prepare(`${select} WHERE ${where.join(" AND ")} ORDER BY b.created_at ${order}, b.id ${order} LIMIT ?`)
+    .bind(...params, limit + 1)
+    .all<BookmarkDbRow>()
+    .then((r) => (r.results ?? []) as BookmarkDbRow[]);
 
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
   const last = page.at(-1);
 
-  // 批量查本页书签的标签（bookmark_tags join tags）
   const bookmarks = page.map(mapRow);
-  if (bookmarks.length > 0) {
-    const placeholders = bookmarks.map(() => "?").join(",");
-    const tagRows = await db
-      .prepare(
-        `SELECT bt.bookmark_id, t.id, t.name, bt.attached_by
-         FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id
-         WHERE bt.bookmark_id IN (${placeholders})
-         ORDER BY bt.attached_at ASC, t.name ASC`,
-      )
-      .bind(...bookmarks.map((b) => b.id))
-      .all<{ bookmark_id: string; id: string; name: string; attached_by: string }>();
-    const byBookmark = new Map<string, ServiceBookmark["tags"]>();
-    for (const r of tagRows.results ?? []) {
-      const list = byBookmark.get(r.bookmark_id) ?? [];
-      list.push({ id: r.id, name: r.name, attachedBy: r.attached_by as "ai" | "human" });
-      byBookmark.set(r.bookmark_id, list);
-    }
-    for (const b of bookmarks) {
-      b.tags = byBookmark.get(b.id) ?? [];
-    }
-  }
+  await attachTags(db, bookmarks);
 
   return {
     bookmarks,
@@ -257,4 +258,56 @@ export async function getReadingProgress(
     readingProgressAnchor: row.anchor,
     readingProgressPercent: row.percent,
   };
+}
+
+// 批量查书签的标签（bookmark_tags join tags），就地写入 bookmark.tags
+async function attachTags(db: D1Database, bookmarks: ServiceBookmark[]): Promise<void> {
+  if (bookmarks.length === 0) return;
+  const placeholders = bookmarks.map(() => "?").join(",");
+  const tagRows = await db
+    .prepare(
+      `SELECT bt.bookmark_id, t.id, t.name, bt.attached_by
+       FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id
+       WHERE bt.bookmark_id IN (${placeholders})
+       ORDER BY bt.attached_at ASC, t.name ASC`,
+    )
+    .bind(...bookmarks.map((b) => b.id))
+    .all<{ bookmark_id: string; id: string; name: string; attached_by: string }>();
+  const byBookmark = new Map<string, ServiceBookmark["tags"]>();
+  for (const r of tagRows.results ?? []) {
+    const list = byBookmark.get(r.bookmark_id) ?? [];
+    list.push({ id: r.id, name: r.name, attachedBy: r.attached_by as "ai" | "human" });
+    byBookmark.set(r.bookmark_id, list);
+  }
+  for (const b of bookmarks) {
+    b.tags = byBookmark.get(b.id) ?? [];
+  }
+}
+
+/**
+ * Load specific bookmarks of one user, in the order of `ids`. Ids that don't exist
+ * or belong to another user are dropped (e.g. stale entries from a search index).
+ */
+export async function getBookmarksByIds(
+  db: D1Database,
+  userId: string,
+  ids: string[],
+): Promise<ServiceBookmark[]> {
+  if (ids.length === 0) return [];
+  const placeholders = ids.map(() => "?").join(",");
+  const rows = await db
+    .prepare(
+      `SELECT b.*, l.description, l.favicon, l.image_url
+       FROM bookmarks b LEFT JOIN bookmark_links l ON l.id = b.id
+       WHERE b.user_id = ? AND b.id IN (${placeholders})`,
+    )
+    .bind(userId, ...ids)
+    .all<BookmarkDbRow>();
+  const byId = new Map((rows.results ?? []).map((r) => [r.id, mapRow(r)]));
+  const bookmarks = ids.flatMap((id) => {
+    const bm = byId.get(id);
+    return bm ? [bm] : [];
+  });
+  await attachTags(db, bookmarks);
+  return bookmarks;
 }
